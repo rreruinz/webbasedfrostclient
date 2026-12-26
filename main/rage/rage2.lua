@@ -1,26 +1,50 @@
 --!nonstrict
 --[[
-	rage2.lua - Rapid Fire and Bullet TP for the web panel (webbasedfrostclient/main/rage/rage2.lua).
+	rage2.lua - Rapid Fire, Bullet TP and Auto Use for the web panel (webbasedfrostclient/main/rage/rage2.lua).
 	Fetched and started by frost_client.lua; it does nothing on its own. Every setting comes from the web panel.
 
 	Returns function(api) -> { Apply(settings), Status(), Unload() }
 		api.makeBind(onActive)  key binding helper from the main script (Hold / Toggle / Always)
-		api.shared              table shared with rage1.lua; Bullet TP reads shared.shot, which Silent Aim publishes,
-														so Bullet TP only rewrites shots while Silent Aim is running
+		api.shared              table shared with frost_client.lua and rage1.lua (contract below)
+
+	Cross-file contract on api.shared (replaces getgenv().FrostRage of the UI version):
+		shared.shot          rage1: { part, time, position } of the last silent-aim shot; read here by Bullet TP
+		shared.aimOn         rage1: true while Silent Aim is installed
+		shared.pickMarked    rage1: function(origin, range) -> BasePart or nil, set while Silent Aim is installed
+		shared.velocityOf    rage1: function(part) -> Vector3, set while Silent Aim is installed
+		shared.select        rage1: the live { Mode, RotateInterval } table of the multi-target pick; written here
+		shared.marks         frost_client.lua: [userId string] = "friendly" | "target" from the panel's Players tab
+		shared.autoOn        set here: true only while Auto Use is engaged; rage1 then prefers the marked-target pick
+		shared.getTargets    set here: function() -> array of Player (the players Auto Use shoots at)
 
 	Panel settings used (names as in lib/schema.js):
 		rapid.enabled, rapid.key, rapid.mode, rapid.rateMultiplier, rapid.minIntervalMs, rapid.shotsPerCheck,
 		rapid.holdToFire, rapid.clearCooldownAttribute
 		bullet.enabled   (no keybind and no other option; the origin offset stays at its default of 3 studs)
+		auto.enabled, auto.targetSource ("Marked" | "Manual"), auto.manualNames (comma separated usernames),
+		auto.selectMode, auto.rotateIntervalMs, auto.switchWeapons, auto.skipEmpty, auto.lookaheadMs, auto.hysteresis,
+		auto.switchIntervalMs, auto.rangeTactical, auto.rangeDoubleBarrel, auto.rangeRevolver
 
 	Ported from tabs/rage/rage2.lua of the FrostClient UI (Rapid Fire cooldown patch + hold-to-fire, Bullet Teleport
-	FireServer origin rewrite) with the same game names. Auto Use, teleport and HvH are not part of this module.
+	FireServer origin rewrite, Auto Use) with the same game names. NOT ported: Auto Use's Teleport, HvH mode, Roam,
+	Void Spam, Pre-Position, and the medic features (Auto Use Stims / Auto Buy Armor / Auto Buy Stims).
+
+	Auto Use gating: the panel switch only records what you want ("requested"). A Heartbeat monitor engages the real
+	effect once Silent Aim, Rapid Fire and Bullet TP are all running (any key mode) and disengages the instant one stops.
+	While engaged it shares Rapid Fire's cooldown clock (lastActivate), so holding the mouse and Auto Use never double the rate.
+	Each frame: pick the nearest / lowest-health / sticky / rotating marked target within the longest weapon range,
+	choose the gun whose range fits (predictively, using the target's velocity from rage1), equip it, fire it. No movement
+	of the character at all.
+
+	Weapon ladder (tools in the Backpack, names include the brackets): the smallest range that still covers the distance wins:
+		distance <= 65 -> [TacticalShotgun]   <= 95 -> [Double-Barrel SG]   <= 250 -> [Revolver]   (ranges from the panel)
 
 	Game-specific names carried over from the supplied script (NOT re-measured here):
 		GunHandler.GetCanShoot; tool children ShootingCooldown / Ammo / Damage / Range; tool attributes "Cooldown" /
 		"Reloading"; the Activated handler's script source contains "GunClient";
-		ReplicatedStorage.MainRemotes.MainRemoteEvent:FireServer("ShootGun", _, origin, list, hitPos, hitInstance)
-	Not measured: how far the server lets a shot's origin move, anti-cheat reaction.
+		ReplicatedStorage.MainRemotes.MainRemoteEvent:FireServer("ShootGun", _, origin, list, hitPos, hitInstance);
+		the three weapon names above
+	Not measured: how far the server lets a shot's origin move, anti-cheat reaction, the guns' real ranges.
 
 	Bullet TP uses one __namecall hook for the whole executor session. A hook cannot be removed, so after Unload it
 	stays in the game's metatable as a pass-through (env.FrostWebRewrite = nil) and the module's closure stays alive.
@@ -41,6 +65,20 @@ return function(api)
 			Burst = 1, -- Activates per due check (1-4); the game's own handler may still reject extras in the same instant
 		},
 		BulletTeleport = { Distance = 3 },
+		AutoUse = {
+			UseMarkedStatus = true,
+			ManualNames = {},       -- set [lowercased username] = true, filled from the panel's text
+			SwitchWeapons = true,
+			SwitchInterval = 0.15,
+			Lookahead = 0.3,
+			Hysteresis = 5,
+			SkipEmpty = true,
+			Weapons = {
+				{ name = "[TacticalShotgun]", range = 65 },
+				{ name = "[Double-Barrel SG]", range = 95 },
+				{ name = "[Revolver]", range = 250 },
+			},
+		},
 	}
 
 	local canPatch = type(getconnections) == "function"
@@ -52,7 +90,7 @@ return function(api)
 	local GunHandler, originalCanShoot
 	local patched = {} -- [handler function] = { tool, index, base }
 	local scannedTools = setmetatable({}, { __mode = "k" })
-	local holding, lastActivate = false, 0
+	local holding, lastActivate = false, 0 -- lastActivate is shared with Auto Use so the two can't double-fire
 
 	-- ====== Rapid Fire ======
 	local function equippedGun()
@@ -75,7 +113,7 @@ return function(api)
 		return math.min(base, math.max(cfg.MinInterval, base / math.max(cfg.RateMultiplier, 1)))
 	end
 
-	local function fireTool(tool)
+	local function fireTool(tool) -- one place that fires: Rapid Fire hold-to-fire and Auto Use both use it
 		local count = math.clamp(math.floor(CONFIG.RapidFire.Burst), 1, 4)
 		for _ = 1, count do
 			if tool.Ammo.Value <= 0 then break end
@@ -269,6 +307,271 @@ return function(api)
 		end
 	end
 
+	-- ====== Auto Use ======
+	-- Players to shoot at: the ones marked "target" on the panel's Players tab, or the usernames typed in the panel.
+	local function currentTargets()
+		local list = {}
+		local cfg = CONFIG.AutoUse
+		if cfg.UseMarkedStatus then
+			local marks = shared.marks
+			if type(marks) == "table" then
+				for _, plr in ipairs(Players:GetPlayers()) do
+					if marks[tostring(plr.UserId)] == "target" then list[#list + 1] = plr end
+				end
+			end
+		else
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if cfg.ManualNames[plr.Name:lower()] then list[#list + 1] = plr end
+			end
+		end
+		return list
+	end
+	shared.getTargets = currentTargets
+
+	local function dependenciesMet()
+		return shared.aimOn == true and rapid ~= nil and env.FrostWebRewrite == rewriteShot
+	end
+
+	local requestedAuto, engagedAuto = false, false
+
+	local function disengageAuto(reason)
+		if not engagedAuto then return end
+		engagedAuto, shared.autoOn = false, false
+		if reason then warn("[Frost/Auto] Auto Use stopped: " .. reason) end
+	end
+
+	local function engageAuto()
+		if engagedAuto then return end
+		engagedAuto, shared.autoOn = true, true
+		print("[Frost/Auto] Auto Use engaged")
+	end
+
+	-- ---- weapon ladder ----
+	local ladder = {}
+	local function rebuildLadder()
+		ladder = table.clone(CONFIG.AutoUse.Weapons)
+		table.sort(ladder, function(a, b) return a.range < b.range end)
+	end
+	rebuildLadder()
+
+	local function maxWeaponRange()
+		local value = 0
+		for _, weapon in ipairs(CONFIG.AutoUse.Weapons) do value = math.max(value, weapon.range) end
+		return value
+	end
+
+	local function findTool(name)
+		local character = player.Character
+		local tool = character and character:FindFirstChild(name)
+		if not (tool and tool:IsA("Tool")) then
+			local backpack = player:FindFirstChildOfClass("Backpack")
+			tool = backpack and backpack:FindFirstChild(name)
+		end
+		if tool and tool:IsA("Tool") then return tool end
+		return nil
+	end
+
+	local function toolUsable(tool)
+		if not tool then return false end
+		local ammo = tool:FindFirstChild("Ammo")
+		return ammo ~= nil and ammo.Value > 0 and tool:GetAttribute("Reloading") ~= true
+	end
+
+	local function weaponFor(distance, heldName)
+		local cfg = CONFIG.AutoUse
+		for _, weapon in ipairs(ladder) do
+			local reach = weapon.range + (weapon.name == heldName and cfg.Hysteresis or 0)
+			if distance <= reach and (not cfg.SkipEmpty or toolUsable(findTool(weapon.name))) then
+				return weapon
+			end
+		end
+		return nil
+	end
+
+	-- the gun is picked for the distance after Lookahead, only if it already covers the CURRENT distance
+	local function chooseWeapon(root, part, heldName)
+		local cfg = CONFIG.AutoUse
+		local offset = part.Position - root.Position
+		local current = offset.Magnitude
+		local velocityOf = shared.velocityOf
+		local targetVelocity = type(velocityOf) == "function" and velocityOf(part) or Vector3.zero
+		local relative = targetVelocity - root.AssemblyLinearVelocity
+		local future = (offset + relative * cfg.Lookahead).Magnitude
+		local weapon = weaponFor(future, heldName)
+		if weapon and current <= weapon.range + (weapon.name == heldName and cfg.Hysteresis or 0) then
+			return weapon
+		end
+		return weaponFor(current, heldName)
+	end
+
+	local lastSwitch, missingWarned = 0, {}
+	local function ensureEquipped(weapon)
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not humanoid or humanoid.Health <= 0 then return false end
+		local held = character:FindFirstChildOfClass("Tool")
+		if held and held.Name == weapon.name then return true end
+		local now = os.clock()
+		if now - lastSwitch < CONFIG.AutoUse.SwitchInterval then return false end
+		local tool = findTool(weapon.name)
+		if not tool then
+			if not missingWarned[weapon.name] then
+				missingWarned[weapon.name] = true
+				warn("[Frost/Auto] Auto Use: no tool named " .. weapon.name .. " in your backpack or hands")
+			end
+			return false
+		end
+		lastSwitch = now
+		humanoid:EquipTool(tool)
+		return false
+	end
+
+	-- ---- per-frame brain ----
+	-- auto.mode: "off" | "dead" | "none" | "target" | "waiting"
+	local auto = { mode = "off", part = nil, weapon = nil }
+
+	-- Heavy part, once per Heartbeat: who is the target and which gun fits.
+	local function acquire()
+		auto.part, auto.weapon = nil, nil
+		if not engagedAuto then
+			auto.mode = "off"
+			return
+		end
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not (humanoid and root) or humanoid.Health <= 0 then
+			auto.mode = "dead"
+			return
+		end
+		local pickMarked = shared.pickMarked
+		if type(pickMarked) ~= "function" then
+			auto.mode = "none"
+			return
+		end
+		local held = character:FindFirstChildOfClass("Tool")
+		local part = pickMarked(root.Position, maxWeaponRange())
+		if part then
+			auto.part, auto.mode = part, "target"
+			if CONFIG.AutoUse.SwitchWeapons then
+				auto.weapon = chooseWeapon(root, part, held and held.Name)
+			end
+			return
+		end
+		auto.mode = #currentTargets() > 0 and "waiting" or "none"
+	end
+
+	-- Cheap part, runs on RenderStepped, Stepped and Heartbeat: equip and fire.
+	local function actFast()
+		if not engagedAuto or auto.mode ~= "target" then return end
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not (humanoid and root) or humanoid.Health <= 0 then return end
+		local cfg = CONFIG.AutoUse
+		local tool
+		if cfg.SwitchWeapons then
+			local weapon = auto.weapon
+			if not weapon or not ensureEquipped(weapon) then return end
+			tool = equippedGun()
+			if not tool or tool.Name ~= weapon.name then return end
+			local part = auto.part
+			if not (part and part.Parent) then return end
+			-- never spend ammo while out of reach of the chosen gun
+			if (part.Position - root.Position).Magnitude > weapon.range + cfg.Hysteresis + 2 then return end
+		else
+			tool = equippedGun()
+			if not tool then return end
+		end
+		local base = baseCooldown(tool)
+		if not base or tool.Ammo.Value <= 0 or tool:GetAttribute("Reloading") == true then return end
+		local now = os.clock()
+		if now - lastActivate >= effectiveCooldown(base) then
+			lastActivate = now
+			fireTool(tool)
+		end
+	end
+
+	local autoWarned = false
+	local function guarded(fn)
+		return function()
+			local ok, err = pcall(fn)
+			if not ok and not autoWarned then
+				autoWarned = true
+				warn("[Frost/Auto] Auto Use error (shown once): " .. tostring(err))
+			end
+		end
+	end
+
+	local autoConns = {
+		RunService.Heartbeat:Connect(guarded(function()
+			if requestedAuto and not engagedAuto and dependenciesMet() then
+				engageAuto()
+			elseif engagedAuto and not dependenciesMet() then
+				disengageAuto("Silent Aim, Rapid Fire or Bullet TP was turned off")
+			end
+			acquire()
+			actFast()
+		end)),
+		RunService.Stepped:Connect(guarded(actFast)),
+		RunService.RenderStepped:Connect(guarded(actFast)),
+	}
+
+	local wasRequested = false
+	-- a setting the server did not send (panel not redeployed yet) keeps its current value
+	local function applyAuto(s)
+		local cfg = CONFIG.AutoUse
+		local source = s["auto.targetSource"]
+		if source == "Marked" or source == "Manual" then cfg.UseMarkedStatus = source == "Marked" end
+		local text = s["auto.manualNames"]
+		if type(text) == "string" then
+			local names = {}
+			for name in text:gmatch("[^,]+") do
+				local trimmed = name:match("^%s*(.-)%s*$"):lower()
+				if trimmed ~= "" then names[trimmed] = true end
+			end
+			cfg.ManualNames = names
+		end
+		if type(s["auto.switchWeapons"]) == "boolean" then cfg.SwitchWeapons = s["auto.switchWeapons"] end
+		if type(s["auto.skipEmpty"]) == "boolean" then cfg.SkipEmpty = s["auto.skipEmpty"] end
+		local lookahead = s["auto.lookaheadMs"]
+		if type(lookahead) == "number" and lookahead >= 0 then cfg.Lookahead = lookahead / 1000 end
+		local hysteresis = s["auto.hysteresis"]
+		if type(hysteresis) == "number" and hysteresis >= 0 then cfg.Hysteresis = hysteresis end
+		local interval = s["auto.switchIntervalMs"]
+		if type(interval) == "number" and interval >= 1 then cfg.SwitchInterval = interval / 1000 end
+		local ranges = { "auto.rangeTactical", "auto.rangeDoubleBarrel", "auto.rangeRevolver" }
+		local changedRange = false
+		for i, key in ipairs(ranges) do
+			local value = s[key]
+			if type(value) == "number" and value >= 1 and cfg.Weapons[i].range ~= value then
+				cfg.Weapons[i].range = value
+				changedRange = true
+			end
+		end
+		if changedRange then rebuildLadder() end
+
+		local selectCfg = shared.select -- owned by rage1.lua; absent when Silent Aim could not be loaded
+		if type(selectCfg) == "table" then
+			local mode = s["auto.selectMode"]
+			if mode == "Nearest" or mode == "Lowest Health" or mode == "Stick Until Dead" or mode == "Rotate" then
+				selectCfg.Mode = mode
+			end
+			local rotate = s["auto.rotateIntervalMs"]
+			if type(rotate) == "number" and rotate >= 1 then selectCfg.RotateInterval = rotate / 1000 end
+		end
+
+		requestedAuto = s["auto.enabled"] == true
+		if requestedAuto then
+			if not wasRequested and not dependenciesMet() then
+				warn("[Frost/Auto] Auto Use is waiting: turn on Silent Aim, Rapid Fire and Bullet TP first (any key mode)")
+			end
+		else
+			disengageAuto()
+		end
+		wasRequested = requestedAuto
+	end
+
 	-- ====== module ======
 	local rapidBind = api.makeBind(function(active)
 		if active then installRapid() else uninstallRapid() end
@@ -286,13 +589,20 @@ return function(api)
 		if rapid then applyCooldowns() end
 		rapidBind.Set(s["rapid.enabled"] == true, s["rapid.key"], s["rapid.mode"])
 		setTeleport(s["bullet.enabled"] == true)
+		applyAuto(s)
 	end
 
 	function module.Status()
-		return { rapid = rapid ~= nil, bullet = env.FrostWebRewrite == rewriteShot }
+		return { rapid = rapid ~= nil, bullet = env.FrostWebRewrite == rewriteShot, auto = engagedAuto }
 	end
 
 	function module.Unload()
+		requestedAuto = false
+		disengageAuto()
+		for _, connection in ipairs(autoConns) do connection:Disconnect() end
+		table.clear(autoConns)
+		shared.getTargets = nil
+		shared.autoOn = false
 		rapidBind.Destroy()
 		uninstallRapid()
 		setTeleport(false)
