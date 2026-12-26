@@ -18,6 +18,10 @@
 	same game names. The UI's medic features and Auto Use link are not part of this module. Prediction uses the UI's
 	default numbers; they are not on the panel. FOV circle thickness (1.5) and the faint fill (0.08) are fixed as in the UI.
 
+	Auto Use contract with rage2.lua (api.shared): this module sets shared.select (live { Mode, RotateInterval }),
+	shared.aimOn, shared.pickMarked(origin, range) and shared.velocityOf(part) while Silent Aim is installed; it reads
+	shared.getTargets() (players Auto Use shoots at) and shared.autoOn (prefer those players over the FOV pick).
+
 	The FOV circle exists only while Silent Aim is installed (same as the UI): with key mode Hold or Toggle it is drawn
 	only while the key has switched Silent Aim on. It uses the Drawing library when the executor has it, otherwise a
 	ScreenGui ring.
@@ -50,11 +54,15 @@ return function(api)
 			Opacity = 0.45, Thickness = 1.5, Filled = false, FillOpacity = 0.08, Color = Color3.new(0, 0, 0),
 		},
 		Ragdoll = { HumanoidStates = true, BallSocketConstraints = true },
+		Select = { Mode = "Nearest", RotateInterval = 2.5 }, -- Auto Use's multi-target pick; written by rage2.lua
 		Prediction = {
 			Enabled = true, LeadTime = 0.05, UsePing = true, PingFactor = 0.5, MaxLead = 0.35, MaxOffset = 25,
 			IgnoreVertical = true, SmoothingTime = 0.08, MinSpeed = 1, ResetSpeed = 150,
 		},
 	}
+
+	shared.select = CONFIG.Select
+	shared.aimOn = false
 
 	local session = nil -- non-nil while the hooks are installed
 	local GunHandler, MainModule, original
@@ -237,7 +245,7 @@ return function(api)
 		return Vector2.new(viewport.X / 2, viewport.Y / 2)
 	end
 
-	local function pickTarget(origin, range)
+	local function pickInFov(origin, range)
 		local camera = workspace.CurrentCamera
 		if not camera then return nil end
 		local center = fovCenter(camera)
@@ -260,6 +268,97 @@ return function(api)
 			end
 		end
 		return bestPart
+	end
+
+	-- ====== marked targets (Auto Use): shared.getTargets() lists the players to shoot at ======
+	local function gatherMarked(origin, range)
+		local out = {}
+		if type(shared.getTargets) ~= "function" then return out end
+		local ok, marked = pcall(shared.getTargets)
+		if not (ok and type(marked) == "table") then return out end
+		for _, other in ipairs(marked) do
+			if typeof(other) == "Instance" and other:IsA("Player") and isTargetable(other) then
+				local character = other.Character
+				local part = targetPartOf(character)
+				if part then
+					local distance = (part.Position - origin).Magnitude
+					if distance <= range and (not CONFIG.WallCheck or isVisible(character, part)) then
+						local humanoid = character:FindFirstChildOfClass("Humanoid")
+						out[#out + 1] = {
+							player = other, part = part, distance = distance,
+							health = humanoid and humanoid.Health or math.huge,
+						}
+					end
+				end
+			end
+		end
+		return out
+	end
+
+	-- The stateful modes keep one `selected` record, so every caller agrees on the same player.
+	local selected = { player = nil, since = 0, mode = nil }
+	local function pickMarked(origin, range)
+		local list = gatherMarked(origin, range)
+		if #list == 0 then
+			selected.player = nil
+			return nil
+		end
+		local mode = CONFIG.Select.Mode
+		if selected.mode ~= mode then
+			selected.player, selected.since, selected.mode = nil, 0, mode
+		end
+		local now = os.clock()
+		local best = nil
+		if mode == "Lowest Health" then
+			for _, entry in ipairs(list) do
+				if not best or entry.health < best.health
+					or (entry.health == best.health and entry.distance < best.distance) then
+					best = entry
+				end
+			end
+		elseif mode == "Stick Until Dead" or mode == "Rotate" then
+			local current = nil
+			for _, entry in ipairs(list) do
+				if entry.player == selected.player then
+					current = entry
+					break
+				end
+			end
+			local expired = mode == "Rotate" and current ~= nil and now - selected.since >= CONFIG.Select.RotateInterval
+			if current and not expired then
+				best = current
+			else
+				if mode == "Rotate" and selected.player then
+					table.sort(list, function(a, b) return a.player.UserId < b.player.UserId end)
+					for _, entry in ipairs(list) do
+						if entry.player.UserId > selected.player.UserId then
+							best = entry
+							break
+						end
+					end
+					best = best or list[1]
+				else
+					for _, entry in ipairs(list) do
+						if not best or entry.distance < best.distance then best = entry end
+					end
+				end
+				selected.player, selected.since = best.player, now
+			end
+		else -- "Nearest"
+			for _, entry in ipairs(list) do
+				if not best or entry.distance < best.distance then best = entry end
+			end
+		end
+		return best and best.part or nil
+	end
+
+	-- while Auto Use is engaged the marked players come first; with none in range the FOV pick still applies
+	local function pickTarget(origin, range)
+		if shared.autoOn then
+			local part = pickMarked(origin, range)
+			if part then return part end
+		end
+		return pickInFov(origin, range)
 	end
 
 	-- ====== wrappers (each falls through to the original once the session is gone) ======
@@ -396,6 +495,10 @@ return function(api)
 		local current = session
 		if not current then return end
 		session = nil
+		shared.aimOn = false -- Auto Use (rage2.lua) depends on this; must drop the moment Silent Aim stops
+		shared.pickMarked = nil
+		shared.velocityOf = nil
+		selected.player = nil
 		for _, connection in ipairs(current.connections) do connection:Disconnect() end
 		current.circle.destroy()
 		if GunHandler.GetAim == wrappedGetAim then GunHandler.GetAim = original.GetAim end
@@ -449,6 +552,9 @@ return function(api)
 				task.wait(1)
 			end
 		end)
+		shared.pickMarked = pickMarked
+		shared.velocityOf = velocityOf
+		shared.aimOn = true
 		return true
 	end
 
