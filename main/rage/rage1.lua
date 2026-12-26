@@ -11,10 +11,16 @@
 	Panel settings used (names as in lib/schema.js):
 		silent.enabled, silent.key, silent.mode, silent.targetPart, silent.wallCheck, silent.friendMode,
 		silent.knockedCheck (the old "Ignore Ragdolled"), silent.maxDistance (0 = the equipped gun's Range)
+		FOV circle: silent.fovVisible, silent.fovRadius (px, also the targeting radius), silent.fovFollowCursor,
+		silent.fovOnlyWithGun, silent.fovFilled, silent.fovOpacity (percent), silent.fovColor ("#rrggbb")
 
-	Ported from tabs/rage/rage1.lua of the FrostClient UI (Silent Aim, target pick, prediction) with the same game
-	names. The UI's FOV circle, medic features and Auto Use link are not part of this module. The FOV radius is fixed
-	at 200 px around the screen centre and prediction uses the UI's default numbers; neither is on the panel.
+	Ported from tabs/rage/rage1.lua of the FrostClient UI (Silent Aim, target pick, prediction, FOV circle) with the
+	same game names. The UI's medic features and Auto Use link are not part of this module. Prediction uses the UI's
+	default numbers; they are not on the panel. FOV circle thickness (1.5) and the faint fill (0.08) are fixed as in the UI.
+
+	The FOV circle exists only while Silent Aim is installed (same as the UI): with key mode Hold or Toggle it is drawn
+	only while the key has switched Silent Aim on. It uses the Drawing library when the executor has it, otherwise a
+	ScreenGui ring.
 
 	Game-specific names carried over from the supplied script (NOT re-measured here):
 		ReplicatedStorage.Modules.GunHandler (GetAim, Trace, ViewData, CastBullet)
@@ -28,6 +34,7 @@ return function(api)
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local RunService = game:GetService("RunService")
 	local Stats = game:GetService("Stats")
+	local UserInputService = game:GetService("UserInputService")
 
 	local shared = api.shared
 	local player = Players.LocalPlayer
@@ -38,7 +45,10 @@ return function(api)
 		MaxDistance = nil,               -- nil = the equipped gun's Range value
 		FriendsMode = false,
 		IgnoreRagdolled = false,         -- the panel's "Knocked Check"
-		FovRadius = 200,
+		FOV = {
+			Radius = 200, FollowCursor = false, Visible = false, OnlyWhenGunEquipped = false,
+			Opacity = 0.45, Thickness = 1.5, Filled = false, FillOpacity = 0.08, Color = Color3.new(0, 0, 0),
+		},
 		Ragdoll = { HumanoidStates = true, BallSocketConstraints = true },
 		Prediction = {
 			Enabled = true, LeadTime = 0.05, UsePing = true, PingFactor = 0.5, MaxLead = 0.35, MaxOffset = 25,
@@ -212,11 +222,26 @@ return function(api)
 		return result == nil or result.Instance:IsDescendantOf(character)
 	end
 
+	-- centre of the FOV circle and of the targeting area: the mouse when "follows cursor" is on and the mouse is
+	-- inside the viewport, otherwise the screen centre
+	local function fovCenter(camera)
+		local viewport = camera.ViewportSize
+		if CONFIG.FOV.FollowCursor then
+			local ok, mouse = pcall(UserInputService.GetMouseLocation, UserInputService)
+			if ok and typeof(mouse) == "Vector2"
+				and mouse.X >= 0 and mouse.Y >= 0
+				and mouse.X <= viewport.X and mouse.Y <= viewport.Y then
+				return mouse
+			end
+		end
+		return Vector2.new(viewport.X / 2, viewport.Y / 2)
+	end
+
 	local function pickTarget(origin, range)
 		local camera = workspace.CurrentCamera
 		if not camera then return nil end
-		local viewport = camera.ViewportSize
-		local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+		local center = fovCenter(camera)
+		local radius = CONFIG.FOV.Radius
 		local bestPart, bestDistance = nil, math.huge
 		for _, other in ipairs(Players:GetPlayers()) do
 			if isTargetable(other) then
@@ -226,7 +251,7 @@ return function(api)
 					local screen = camera:WorldToViewportPoint(part.Position)
 					if screen.Z > 0 then
 						local distance = (Vector2.new(screen.X, screen.Y) - center).Magnitude
-						if distance <= CONFIG.FovRadius and distance < bestDistance
+						if distance <= radius and distance < bestDistance
 							and (not CONFIG.WallCheck or isVisible(character, part)) then
 							bestPart, bestDistance = part, distance
 						end
@@ -287,6 +312,74 @@ return function(api)
 		return data
 	end
 
+	-- ====== FOV circle: Drawing library when present, otherwise a ScreenGui ring (same as the UI's rage1.lua) ======
+	local function createCircle()
+		if type(Drawing) == "table" and type(Drawing.new) == "function" then
+			local okDraw, circle = pcall(Drawing.new, "Circle")
+			if okDraw and circle then
+				circle.NumSides = 64
+				circle.Visible = false
+				return {
+					style = function(fov)
+						circle.Color = fov.Color
+						circle.Thickness = fov.Thickness
+						circle.Filled = fov.Filled
+						circle.Transparency = fov.Filled and fov.FillOpacity or fov.Opacity -- Drawing: 1 = opaque
+					end,
+					update = function(center, radius, visible)
+						circle.Position = center
+						circle.Radius = radius
+						circle.Visible = visible
+					end,
+					destroy = function()
+						pcall(function() circle:Remove() end)
+					end,
+				}
+			end
+		end
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "FrostSilentFov"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		local frame = Instance.new("Frame")
+		frame.AnchorPoint = Vector2.new(0.5, 0.5)
+		frame.BorderSizePixel = 0
+		frame.Visible = false
+		frame.Parent = gui
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = frame
+		local stroke = Instance.new("UIStroke")
+		stroke.Parent = frame
+		local okHui, hui = pcall(function() return gethui() end)
+		local parent = (okHui and typeof(hui) == "Instance") and hui or game:GetService("CoreGui")
+		if not pcall(function() gui.Parent = parent end) then
+			gui.Parent = player:WaitForChild("PlayerGui")
+		end
+		return {
+			style = function(fov)
+				frame.BackgroundColor3 = fov.Color
+				frame.BackgroundTransparency = fov.Filled and (1 - fov.FillOpacity) or 1
+				stroke.Color = fov.Color
+				stroke.Thickness = fov.Thickness
+				stroke.Transparency = 1 - fov.Opacity
+				stroke.Enabled = not fov.Filled
+			end,
+			update = function(center, radius, visible)
+				frame.Position = UDim2.fromOffset(center.X, center.Y)
+				frame.Size = UDim2.fromOffset(radius * 2, radius * 2)
+				frame.Visible = visible
+			end,
+			destroy = function()
+				gui:Destroy()
+			end,
+		}
+	end
+
+	local function restyle()
+		if session then session.circle.style(CONFIG.FOV) end
+	end
+
 	-- ====== install / uninstall ======
 	local function loadModules()
 		local modules = ReplicatedStorage:FindFirstChild("Modules")
@@ -304,6 +397,7 @@ return function(api)
 		if not current then return end
 		session = nil
 		for _, connection in ipairs(current.connections) do connection:Disconnect() end
+		current.circle.destroy()
 		if GunHandler.GetAim == wrappedGetAim then GunHandler.GetAim = original.GetAim end
 		if GunHandler.Trace == wrappedTrace then GunHandler.Trace = original.Trace end
 		if GunHandler.ViewData == wrappedViewData then GunHandler.ViewData = original.ViewData end
@@ -325,12 +419,23 @@ return function(api)
 		GunHandler, MainModule = gun, main
 		original = { GetAim = gun.GetAim, Trace = gun.Trace, ViewData = gun.ViewData }
 
-		local current = { connections = {} }
+		local current = { connections = {}, circle = createCircle() }
 		session = current
+		current.circle.style(CONFIG.FOV)
 		GunHandler.GetAim = wrappedGetAim
 		GunHandler.Trace = wrappedTrace
 		GunHandler.ViewData = wrappedViewData
 
+		table.insert(current.connections, RunService.RenderStepped:Connect(function()
+			local camera = workspace.CurrentCamera
+			local fov = CONFIG.FOV
+			if not camera then
+				current.circle.update(Vector2.zero, fov.Radius, false)
+				return
+			end
+			local visible = fov.Visible and (not fov.OnlyWhenGunEquipped or equippedGun() ~= nil)
+			current.circle.update(fovCenter(camera), fov.Radius, visible)
+		end))
 		table.insert(current.connections, RunService.Heartbeat:Connect(function()
 			updateTracks(os.clock())
 		end))
@@ -351,6 +456,13 @@ return function(api)
 		if active then install() else uninstall() end
 	end)
 
+	local function parseHex(text) -- "#rrggbb" -> Color3, nil when malformed
+		if type(text) ~= "string" then return nil end
+		local r, g, b = text:match("^#(%x%x)(%x%x)(%x%x)$")
+		if not r then return nil end
+		return Color3.fromRGB(tonumber(r, 16), tonumber(g, 16), tonumber(b, 16))
+	end
+
 	local module = {}
 
 	function module.Apply(s)
@@ -360,6 +472,21 @@ return function(api)
 		CONFIG.IgnoreRagdolled = s["silent.knockedCheck"] == true
 		local maxDistance = s["silent.maxDistance"]
 		CONFIG.MaxDistance = (type(maxDistance) == "number" and maxDistance > 0) and maxDistance or nil
+
+		-- FOV: a key the server does not send (panel not redeployed yet) keeps its current value
+		local fov = CONFIG.FOV
+		if type(s["silent.fovVisible"]) == "boolean" then fov.Visible = s["silent.fovVisible"] end
+		local radius = s["silent.fovRadius"]
+		if type(radius) == "number" and radius == radius and radius >= 1 then fov.Radius = radius end
+		if type(s["silent.fovFollowCursor"]) == "boolean" then fov.FollowCursor = s["silent.fovFollowCursor"] end
+		if type(s["silent.fovOnlyWithGun"]) == "boolean" then fov.OnlyWhenGunEquipped = s["silent.fovOnlyWithGun"] end
+		if type(s["silent.fovFilled"]) == "boolean" then fov.Filled = s["silent.fovFilled"] end
+		local opacity = s["silent.fovOpacity"]
+		if type(opacity) == "number" and opacity == opacity then fov.Opacity = math.clamp(opacity / 100, 0.05, 1) end
+		local color = parseHex(s["silent.fovColor"])
+		if color then fov.Color = color end
+		restyle()
+
 		bind.Set(s["silent.enabled"] == true, s["silent.key"], s["silent.mode"])
 	end
 
