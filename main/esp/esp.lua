@@ -4,7 +4,7 @@
 	script (frost_client.lua); it does nothing on its own.
 
 	Everything that draws on other players is in here:
-	  - Name ESP: the player's name above the head, colour cycle white -> light blue -> light red -> white.
+	  - Name ESP: the player's name above the head, colour cycle through the panel's theme (Frost by default).
 	  - Distance ESP: distance in studs under the feet.
 	  - Health ESP: health as text under the feet, green -> yellow -> red by how much is left.
 	  - Tool ESP: the name of the Tool the player is holding, under the feet.
@@ -15,7 +15,7 @@
 
 	Returns a table:
 	  Config          the settings below; ShowName, ShowDistance, ShowHealth, ShowTool, CycleSeconds, UpdateHz,
-	                  ReconcileHz, FriendlyColor, TargetColor, the suffixes and the health/tool options are read live,
+	                  ReconcileHz, ThemeColors, FriendlyColor, TargetColor, the suffixes and the health/tool options are read live,
 	                  Font, TextSize, Outline, Lowercase and the offsets apply to labels created afterwards
 	  Marks           { [userId string] = "friendly" | "target" }; fill it to colour players, neutral = absent
 	  Start(parent, reparent)   parent: the ScreenGui the labels go into; reparent: optional function that puts that
@@ -51,13 +51,14 @@ local ESP = {
 	MaxDistance = 2000,  -- studs; 0 = leave the engine default (no limit)
 	HeadOffset = 0.9,    -- studs above the head's centre (the head's top is about 0.6); shrinks with distance
 	PixelGap = 2,        -- screen pixels between the text's bottom edge and that point; constant at any distance
-	CycleSeconds = 9,    -- one full white -> blue -> red -> white loop
+	CycleSeconds = 9,    -- one full loop through the theme colours
+	ThemeColors = nil,   -- { Color3, Color3, Color3 } from the panel (read live); nil = the Frost colours below
 	UpdateHz = 30,
 	ReconcileHz = 10,    -- how often every player is re-checked and re-attached if anything went missing
 	HideWhenDead = true, -- hide the labels while the player's Humanoid health is 0 (they come back by themselves)
 }
 
--- ESP colour stops. The last stop equals the first so the loop is seamless.
+-- ESP colour stops (Frost until a theme replaces them). The last stop equals the first so the loop is seamless.
 local WHITE = Color3.fromRGB(255, 255, 255)
 local LIGHT_BLUE = Color3.fromRGB(150, 205, 255)
 local LIGHT_RED = Color3.fromRGB(255, 140, 145)
@@ -338,6 +339,10 @@ local function Start(parentGui, reparentFn)
 		local t = os.clock() - started
 
 		if ESP.Enabled then
+			local theme = ESP.ThemeColors
+			if theme then
+				ESP_STOPS[1], ESP_STOPS[2], ESP_STOPS[3], ESP_STOPS[4] = theme[1], theme[2], theme[3], theme[1]
+			end
 			local color = colorAt(t, ESP_STOPS, math.max(ESP.CycleSeconds, 0.1))
 			espColor = color
 
