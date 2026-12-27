@@ -27,6 +27,8 @@
 	(safeWindowStuds in safeWindowMs), so a far target is approached over seconds instead of one huge jump. The
 	limits are uncalibrated guesses; see the cfg comments. On by default (hvh.safeMode = false restores the old behaviour).
 	Overhead pose (hvh.overhead, on by default): near the target it holds above its head facing straight down.
+	Camera (hvh.lockCamera, off by default): the camera is no longer pinned on the target. The old comment said Silent
+	Aim needs the target at the screen centre; if Silent Aim then stops finding it, set lockCamera = true.
 
 	Void hops stay near the target (voidRange studs), happen at most once per voidHopMs, and are skipped whenever
 	the last second of movement plus the planned out-and-back trip would pass maxStudsPerSec. The near-target spots
@@ -67,10 +69,11 @@ return function(api)
 		-- hopping to a new random spot around it every jumpMs (that orbiting is what looked like fast spinning).
 		overhead = true,
 		overheadHeight = 5,    -- studs above the target's root; must stay under radius + 6 (the safe-mode fire gate)
-		safeHopStuds = 20,    -- longest single teleport while safe mode is on
+		safeHopStuds = 50,     -- longest single teleport while safe mode is on
 		safeWindowMs = 300,    -- rolling window the budget is counted over (1000 max); keep it >= the detector's window
-		safeWindowStuds = 40,  -- most studs of teleport path allowed inside that window (40 per 0.3s is ~133 studs/s)
-		safeVoidRange = 25,    -- void hops stay this close to the target at most (replaces voidRange while safe)
+		safeWindowStuds = 100, -- most studs of teleport path allowed in that window (100 per 0.3s is ~333 studs/s; 40 was not flagged)
+		safeVoidRange = 40,    -- void hops stay this close to the target at most (replaces voidRange while safe)
+		lockCamera = false,    -- true = camera is pinned on the target (spectating it); Silent Aim may need that, see header
 	}
 
 	local active = false
@@ -480,7 +483,7 @@ return function(api)
 		end
 
 		-- the camera stays on the target so Silent Aim finds it at the screen centre
-		cameraCFrame = CFrame.lookAt(troot.Position + Vector3.new(0, 4, 10), troot.Position)
+		cameraCFrame = cfg.lockCamera and CFrame.lookAt(troot.Position + Vector3.new(0, 4, 10), troot.Position) or nil
 
 		if not effect(target, "K.O") then
 			resetStomp(nil) -- the next knock starts at the head again
