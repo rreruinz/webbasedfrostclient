@@ -25,7 +25,8 @@
 
 	Safe mode (new, hvh.safeMode): every teleport is limited per call (safeHopStuds) and per rolling window
 	(safeWindowStuds in safeWindowMs), so a far target is approached over seconds instead of one huge jump. The
-	limits are uncalibrated guesses; see the cfg comments. Off by default, behaviour with it off is unchanged.
+	limits are uncalibrated guesses; see the cfg comments. On by default (hvh.safeMode = false restores the old behaviour).
+	Overhead pose (hvh.overhead, on by default): near the target it holds above its head facing straight down.
 
 	Void hops stay near the target (voidRange studs), happen at most once per voidHopMs, and are skipped whenever
 	the last second of movement plus the planned out-and-back trip would pass maxStudsPerSec. The near-target spots
@@ -61,8 +62,12 @@ return function(api)
 		-- Safe mode (see moveTo): every teleport is limited to safeHopStuds per call AND to safeWindowStuds of total
 		-- path inside any rolling safeWindowMs. All three numbers are UNCALIBRATED guesses: the only measured data is
 		-- that ~800 studs in 0.22s was flagged. Lower safeWindowStuds until the kicks stop.
-		safeMode = false,
-		safeHopStuds = 20,     -- longest single teleport while safe mode is on
+		safeMode = true,       -- now on by default: the panel has no toggle for hvh.safeMode yet
+		-- Overhead pose: while firing, hold still above the target's head, body pointing down at it, instead of
+		-- hopping to a new random spot around it every jumpMs (that orbiting is what looked like fast spinning).
+		overhead = true,
+		overheadHeight = 5,    -- studs above the target's root; must stay under radius + 6 (the safe-mode fire gate)
+		safeHopStuds = 20,    -- longest single teleport while safe mode is on
 		safeWindowMs = 300,    -- rolling window the budget is counted over (1000 max); keep it >= the detector's window
 		safeWindowStuds = 40,  -- most studs of teleport path allowed inside that window (40 per 0.3s is ~133 studs/s)
 		safeVoidRange = 25,    -- void hops stay this close to the target at most (replaces voidRange while safe)
@@ -509,8 +514,14 @@ return function(api)
 				if not stepReload(now, true) then unequip() end
 				voidHop(root, troot.Position, now)
 			else
-				if not spot or now - spotAt >= cfg.jumpMs / 1000 then spot, spotAt = aroundOffset(), now end
-				moveTo(root, CFrame.lookAt(troot.Position + spot, troot.Position))
+				if cfg.overhead then
+					-- straight down at the target; the explicit up vector keeps lookAt from going degenerate
+					local tpos = troot.Position
+					moveTo(root, CFrame.lookAt(tpos + Vector3.new(0, cfg.overheadHeight, 0), tpos, Vector3.new(0, 0, -1)))
+				else
+					if not spot or now - spotAt >= cfg.jumpMs / 1000 then spot, spotAt = aroundOffset(), now end
+					moveTo(root, CFrame.lookAt(troot.Position + spot, troot.Position))
+				end
 				if stepReload(now, true) then return end
 				local since = (now - phaseStart) * 1000
 				local window = since >= cfg.settleMs and since < cfg.settleMs + cfg.nearMs
