@@ -7,6 +7,22 @@
 	It only moves, equips, reloads and fires. Aiming and the shot origin are Silent Aim, Rapid Fire and Bullet TP,
 	which frost_client.lua switches on while HvH is active. Timings are untuned defaults.
 
+	Loop (changed): a cheap "think" runs once per Heartbeat and decides the state, the target and which gun to hold.
+	A fast "act" runs on Heartbeat, Stepped AND RenderStepped and only applies that decision: move, press keys, fire.
+	This cuts the delay between a decision and it happening on screen/on the wire to at most a third of a frame,
+	instead of waiting for the next Heartbeat.
+
+	Firing (changed): the old version called Tool:Activate() once per Heartbeat and Tool:Deactivate() on the next
+	one, so the fastest possible rate was tied to the Heartbeat rate (about 30 shots/s at 60 Hz, fewer under load).
+	It now runs on a real clock: triggerHoldMs is how long an Activate is held before Deactivate, fireGapMs is the
+	gap after that release before the next Activate. Both are plain cfg numbers (hvh.triggerHoldMs / hvh.fireGapMs
+	on the panel) and are no longer tied to frame rate, so lowering them raises the rate directly instead of being
+	capped by however often Heartbeat happens to fire. Firing still only happens inside the existing settle -> near
+	window of each attack cycle; that window is unchanged, it is just serviced far more often now.
+	NOT measured: whether this game's gun script needs a release between two Activate calls at all, or fires again
+	on a bare repeated Activate(). The hold/gap split assumes a release is needed (the safer assumption); if testing
+	shows it is not, set triggerHoldMs very low (it still works, just wastes a little time holding) or try 0.
+
 	Void hops stay near the target (voidRange studs), happen at most once per voidHopMs, and are skipped whenever
 	the last second of movement plus the planned out-and-back trip would pass maxStudsPerSec. The near-target spots
 	are not skipped (they are the attack) but they count toward that total.
@@ -32,24 +48,31 @@ local BUDGET_WINDOW = 1      -- s over which moved studs are added up
 
 return function(api)
 	local player = Players.LocalPlayer
-	local cfg = { voidMs = 250, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 60, stompHeight = 3, stompHoldMs = 500, settleMs = 120, tailMs = 150,
-		stompVoid = false, voidHopMs = 100, maxStudsPerSec = 300 }
+	local cfg = {
+		voidMs = 250, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 60, stompHeight = 3, stompHoldMs = 500,
+		settleMs = 120, tailMs = 150, stompVoid = false, voidHopMs = 100, maxStudsPerSec = 300,
+		triggerHoldMs = 25, -- how long each Activate is held before Deactivate (see header: assumes a release is needed)
+		fireGapMs = 10,     -- minimum gap after a release before the next Activate; lower = faster, both are untuned
+	}
 
 	local active = false
-	local heartbeat = nil
+	local heartbeat, steppedConn, renderConn = nil, nil, nil
 	local state = "off"          -- "off" | "idle" | "waiting" | "fighting" | "stomping" | "down"
 	local target = nil           -- Player
+	local troot = nil            -- target's HumanoidRootPart, refreshed once per Heartbeat by think()
 	local origin = nil           -- our CFrame before HvH started moving us
 	local nearPhase, phaseStart = false, 0
 	local spot, spotAt = nil, 0  -- current offset around the target
 	local cameraCFrame = nil
 	local gun, gunSince = nil, 0 -- gun name we are fighting with
+	local gunTool = nil          -- the Tool for `gun`, refreshed once per Heartbeat by think(), fired by act()
 	local reload = nil           -- { name, start, pressed }
 	local reloading = {}         -- [gun name] = os.clock() when it may be retried
-	local triggerDown = nil      -- tool we called Activate on
+	-- trigger.state "idle" | "down"; trigger.at = last Activate (down) or last release (idle), used for pacing
+	local trigger = { state = "idle", tool = nil, at = 0 }
 	-- at = when we got onto the body (nil while in the void), pressed = when E was sent there
 	local stomp = { target = nil, part = 1, tries = 0, at = nil, pressed = nil, left = 0 }
-	local warned = false
+	local warned, warnedAct = false, false
 	local moves = {}             -- { { t, studs } } every teleport of the last BUDGET_WINDOW seconds
 	local voidSpot, voidAt = nil, 0 -- where the current void stay is and when it was chosen
 	local waitAnchor = nil       -- where the void cloud is centred while there is no target body
@@ -114,6 +137,33 @@ return function(api)
 		end
 	end
 
+	---------------------------------------------------------------- trigger (real-time paced, see header)
+	-- Always safe to call: stops holding the current tool (if any) and starts the release-gap timer from `now`
+	-- (defaults to a fresh os.clock() for the callers that are not already inside a now-stamped tick).
+	local function releaseTrigger(now)
+		if trigger.state == "down" and trigger.tool and trigger.tool.Parent then
+			pcall(function() trigger.tool:Deactivate() end)
+		end
+		trigger.state, trigger.tool, trigger.at = "idle", nil, now or os.clock()
+	end
+
+	-- Called every act() tick while the fire window is open. Fires at most once per (triggerHoldMs + fireGapMs).
+	local function tryFire(now, char, tool)
+		if trigger.state == "down" then
+			if now - trigger.at >= cfg.triggerHoldMs / 1000 then
+				releaseTrigger(now)
+			end
+			return
+		end
+		if now - trigger.at < cfg.fireGapMs / 1000 then return end
+		if not (tool and tool.Parent == char) then return end
+		local ammo = tool:FindFirstChild("Ammo")
+		if not ammo or ammo.Value <= 0 then return end
+		if pcall(function() tool:Activate() end) then
+			trigger.tool, trigger.state, trigger.at = tool, "down", now
+		end
+	end
+
 	---------------------------------------------------------------- guns
 	local function findGun(name)
 		local char = player.Character
@@ -125,13 +175,6 @@ return function(api)
 		local ammo, max = tool:FindFirstChild("Ammo"), tool:FindFirstChild("MaxAmmo")
 		if not ammo or not max then return nil, nil end
 		return ammo.Value, max.Value
-	end
-
-	local function releaseTrigger()
-		if triggerDown then
-			if triggerDown.Parent then triggerDown:Deactivate() end
-			triggerDown = nil
-		end
 	end
 
 	local function equip(tool)
@@ -201,7 +244,7 @@ return function(api)
 		return ammo ~= nil and ammo > 0 and (reloading[name] or 0) <= now
 	end
 
-	-- keeps a loaded gun in hand, moving to the next one every swapMs (0 = only when empty)
+	-- keeps a loaded gun in hand, moving to the next one every swapMs (0 = only when empty); returns the Tool
 	local function holdGun(now)
 		local swap = cfg.swapMs > 0 and now - gunSince >= cfg.swapMs / 1000
 		if swap or not gun or not usable(gun, now) then
@@ -247,7 +290,8 @@ return function(api)
 	end
 
 	-- Stays in the void: picks a new void point at most every voidHopMs, and only if the trip there plus the trip
-	-- back to the anchor still fits the budget; otherwise it does nothing this frame.
+	-- back to the anchor still fits the budget; otherwise it does nothing this call. Safe to call several times
+	-- per real frame: the voidHopMs check above makes every extra call before that a no-op.
 	local function voidHop(root, anchor, now)
 		if voidSpot and now - voidAt < cfg.voidHopMs / 1000 then return end
 		local cf = voidCFrame(anchor)
@@ -293,6 +337,10 @@ return function(api)
 
 	-- get onto a part, press E, stay for stompHoldMs (then the void if stompVoid); after STOMP_TRIES presses, next part
 	local function stepStomp(now, root, char, anchor)
+		if not char then
+			voidHop(root, anchor, now)
+			return
+		end
 		if not stomp.at and (not cfg.stompVoid or now - stomp.left >= cfg.voidMs / 1000) then
 			if stomp.tries >= STOMP_TRIES then
 				stomp.tries = 0
@@ -318,15 +366,16 @@ return function(api)
 		end
 	end
 
-	---------------------------------------------------------------- one frame
-	local function step()
-		local now = os.clock()
+	---------------------------------------------------------------- think: once per Heartbeat, decides everything
+	-- Figures out state, target, the gun to hold and whether the fight is in its void or near sub-phase. Does not
+	-- move, press a key or fire: act() (below) does that, every tick, from what think() just decided.
+	local function think(now)
 		local char = player.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		if not root or not hum or hum.Health <= 0 or effect(player, "Dead") or effect(player, "K.O") then
-			state, origin, reload, cameraCFrame, voidSpot = "down", nil, nil, nil, nil
-			releaseTrigger()
+			state, target, troot, origin, reload, cameraCFrame, voidSpot, gunTool = "down", nil, nil, nil, nil, nil, nil, nil
+			releaseTrigger(now)
 			return
 		end
 
@@ -337,19 +386,18 @@ return function(api)
 				origin = nil
 				unequip()
 			end
-			state, reload, cameraCFrame, voidSpot = "idle", nil, nil, nil
+			state, troot, reload, cameraCFrame, voidSpot, gunTool = "idle", nil, nil, nil, nil, nil
+			releaseTrigger(now)
 			return
 		end
 		origin = origin or root.CFrame
 
-		local troot = partsOf(target)
+		troot = partsOf(target)
 		if not troot then
 			if state ~= "waiting" then waitAnchor = root.Position end
-			state = "waiting"
-			releaseTrigger()
+			state, gunTool = "waiting", nil
+			releaseTrigger(now)
 			nearPhase, phaseStart = false, 0
-			voidHop(root, waitAnchor, now)
-			stepReload(now, false)
 			return
 		end
 
@@ -361,67 +409,98 @@ return function(api)
 		else
 			state = "stomping"
 			if stomp.target ~= target then resetStomp(target) end
-			nearPhase, phaseStart, reload = false, 0, nil
+			nearPhase, phaseStart, reload, gunTool = false, 0, nil, nil
 			unequip() -- no gun work while stomping: swapping one in can swallow the E press
-			stepStomp(now, root, target.Character, troot.Position)
 			return
 		end
 
 		state = "fighting"
 		stepPhase(now)
+		gunTool = nearPhase and holdGun(now) or nil
 		if not nearPhase then
-			-- hands empty before leaving, so nothing can be fired from the void
-			releaseTrigger()
-			if not stepReload(now, true) then unequip() end
-			voidHop(root, troot.Position, now)
-		else
-			if not spot or now - spotAt >= cfg.jumpMs / 1000 then spot, spotAt = aroundOffset(), now end
-			moveTo(root, CFrame.lookAt(troot.Position + spot, troot.Position))
-			if stepReload(now, true) then return end
-			local tool = holdGun(now)
-			local since = (now - phaseStart) * 1000
-			local window = since >= cfg.settleMs and since < cfg.settleMs + cfg.nearMs
-			if triggerDown then
-				releaseTrigger() -- press and release on alternate frames so semi-automatic guns fire again
-			elseif window and tool and tool.Parent == char then
-				tool:Activate()
-				triggerDown = tool
+			releaseTrigger(now) -- hands empty before leaving, so nothing can be fired from the void
+		end
+	end
+
+	---------------------------------------------------------------- act: every tick, only carries out the decision
+	local function act(now)
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not root then return end
+
+		if state == "waiting" then
+			voidHop(root, waitAnchor, now)
+			stepReload(now, false)
+		elseif state == "fighting" and troot then
+			if not nearPhase then
+				if not stepReload(now, true) then unequip() end
+				voidHop(root, troot.Position, now)
+			else
+				if not spot or now - spotAt >= cfg.jumpMs / 1000 then spot, spotAt = aroundOffset(), now end
+				moveTo(root, CFrame.lookAt(troot.Position + spot, troot.Position))
+				if stepReload(now, true) then return end
+				local since = (now - phaseStart) * 1000
+				local window = since >= cfg.settleMs and since < cfg.settleMs + cfg.nearMs
+				if window then
+					tryFire(now, char, gunTool)
+				elseif trigger.state == "down" then
+					releaseTrigger(now) -- window closed mid-hold: stop before the next cycle, don't carry it over
+				end
 			end
+		elseif state == "stomping" and troot then
+			stepStomp(now, root, target and target.Character, troot.Position)
 		end
 	end
 
 	---------------------------------------------------------------- on / off
 	local function stop()
-		if heartbeat then
-			heartbeat:Disconnect()
-			heartbeat = nil
-		end
+		if heartbeat then heartbeat:Disconnect(); heartbeat = nil end
+		if steppedConn then steppedConn:Disconnect(); steppedConn = nil end
+		if renderConn then renderConn:Disconnect(); renderConn = nil end
 		pcall(function() RunService:UnbindFromRenderStep(CAMERA_STEP) end)
 		pcall(unequip)
 		local char = player.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
 		if root and origin then moveTo(root, origin) end
-		state, target, origin, reload, cameraCFrame, gun, voidSpot, waitAnchor = "off", nil, nil, nil, nil, nil, nil, nil
+		state, target, troot, origin, reload, cameraCFrame, gun, gunTool, voidSpot, waitAnchor =
+			"off", nil, nil, nil, nil, nil, nil, nil, nil, nil
+		trigger.state, trigger.tool, trigger.at = "idle", nil, 0
 		table.clear(reloading)
 		table.clear(moves)
 		resetStomp(nil)
 	end
 
 	local function start()
-		nearPhase, phaseStart, warned = false, os.clock(), false
+		nearPhase, phaseStart, warned, warnedAct = false, os.clock(), false, false
 		table.clear(moves)
-		voidSpot, waitAnchor = nil, nil
+		voidSpot, waitAnchor, gunTool = nil, nil, nil
+		trigger.state, trigger.tool, trigger.at = "idle", nil, os.clock()
 		RunService:BindToRenderStep(CAMERA_STEP, Enum.RenderPriority.Camera.Value + 1, function()
 			local camera = workspace.CurrentCamera
 			if camera and cameraCFrame then camera.CFrame = cameraCFrame end
 		end)
-		heartbeat = RunService.Heartbeat:Connect(function()
-			local ok, err = pcall(step)
+		local function safeThink()
+			local ok, err = pcall(think, os.clock())
 			if not ok and not warned then
 				warned = true
-				warn("[Frost Client] HvH step failed: " .. tostring(err))
+				warn("[Frost Client] HvH think failed: " .. tostring(err))
 			end
+		end
+		local function safeAct()
+			local ok, err = pcall(act, os.clock())
+			if not ok and not warnedAct then
+				warnedAct = true
+				warn("[Frost Client] HvH act failed: " .. tostring(err))
+			end
+		end
+		-- think (target/state/gun decisions) only needs Heartbeat resolution; act (move/reload-keys/fire) runs on
+		-- Heartbeat, Stepped AND RenderStepped so the next shot or step waits at most a third of a frame.
+		heartbeat = RunService.Heartbeat:Connect(function()
+			safeThink()
+			safeAct()
 		end)
+		steppedConn = RunService.Stepped:Connect(safeAct)
+		renderConn = RunService.RenderStepped:Connect(safeAct)
 	end
 
 	local bind = api.makeBind(function(on)
