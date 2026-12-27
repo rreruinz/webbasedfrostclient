@@ -53,6 +53,7 @@ return function(api)
 		settleMs = 120, tailMs = 150, stompVoid = false, voidHopMs = 100, maxStudsPerSec = 300,
 		triggerHoldMs = 25, -- how long each Activate is held before Deactivate (see header: assumes a release is needed)
 		fireGapMs = 10,     -- minimum gap after a release before the next Activate; lower = faster, both are untuned
+		maxJumpStuds = 500, -- longest single teleport moveTo() will take in one call; 0 = no cap. See moveTo below.
 	}
 
 	local active = false
@@ -264,15 +265,28 @@ return function(api)
 	end
 
 	---------------------------------------------------------------- moving
-	-- every teleport goes through here so its length is counted
+	-- Every teleport goes through here, which does two things: counts its length for the budget below, and caps
+	-- a single hop at maxJumpStuds (0 = no cap). A hop longer than that would show up to the server as one huge
+	-- instant jump, which is the shape of move an anti-cheat teleport check looks for and can get the account
+	-- kicked. Instead it moves only maxJumpStuds this call, in the same direction, keeping the destination's
+	-- facing; whoever called moveTo (fighting, a void hop, a stomp, returning home) calls it again next tick with
+	-- much the same destination, so the rest of the distance is covered over the following tick or two instead of
+	-- in one step. A caller that only means to call this once (the two "return to origin" spots below) has to
+	-- keep calling it until it reports arrival; it returns true once the full distance has been covered.
 	local function moveTo(root, cframe)
-		local studs = (cframe.Position - root.Position).Magnitude
-		if studs == studs and studs < math.huge then
-			moves[#moves + 1] = { os.clock(), studs }
+		local delta = cframe.Position - root.Position
+		local studs = delta.Magnitude
+		if not (studs == studs and studs < math.huge) then return true end -- NaN/inf target: nothing sane to do
+		local cap = cfg.maxJumpStuds
+		if cap and cap > 0 and studs > cap then
+			cframe = CFrame.new(root.Position + delta.Unit * cap) * (cframe - cframe.Position)
+			studs = cap
 		end
+		moves[#moves + 1] = { os.clock(), studs }
 		root.CFrame = cframe
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
+		return studs >= delta.Magnitude - 0.05
 	end
 
 	-- studs teleported during the last BUDGET_WINDOW seconds
@@ -292,11 +306,20 @@ return function(api)
 	-- Stays in the void: picks a new void point at most every voidHopMs, and only if the trip there plus the trip
 	-- back to the anchor still fits the budget; otherwise it does nothing this call. Safe to call several times
 	-- per real frame: the voidHopMs check above makes every extra call before that a no-op.
+	-- The out/back distances here are capped the same way moveTo caps them: a target picked up from across the
+	-- map would otherwise make "out" alone bigger than the whole per-second budget, and this check would refuse
+	-- the hop forever rather than taking it in steps. moveTo's own return value (true once a hop fully lands)
+	-- tells the void point apart from the anchor it was aimed at from here, so later calls see the real remaining
+	-- distance instead of the original one.
+	local function cappedDistance(studs)
+		local cap = cfg.maxJumpStuds
+		return (cap and cap > 0) and math.min(studs, cap) or studs
+	end
 	local function voidHop(root, anchor, now)
 		if voidSpot and now - voidAt < cfg.voidHopMs / 1000 then return end
 		local cf = voidCFrame(anchor)
-		local out = (cf.Position - root.Position).Magnitude
-		local back = (anchor - cf.Position).Magnitude
+		local out = cappedDistance((cf.Position - root.Position).Magnitude)
+		local back = cappedDistance((anchor - cf.Position).Magnitude)
 		if studsSpent(now) + out + back > cfg.maxStudsPerSec then return end
 		voidSpot, voidAt = cf, now
 		moveTo(root, cf)
@@ -381,8 +404,9 @@ return function(api)
 
 		target = pickTarget()
 		if not target then
-			if origin then
-				moveTo(root, origin)
+			-- a trip home over maxJumpStuds takes a few think() ticks; origin is kept (and retried) until
+			-- moveTo reports the character has actually arrived, instead of stopping after the first capped hop.
+			if origin and moveTo(root, origin) then
 				origin = nil
 				unequip()
 			end
@@ -461,7 +485,15 @@ return function(api)
 		pcall(unequip)
 		local char = player.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
-		if root and origin then moveTo(root, origin) end
+		if root and origin then
+			-- stop() only runs once, so a trip home over maxJumpStuds needs its own small retry loop here (think()
+			-- isn't ticking any more to do it): take capped hops a frame apart until arrived, capped tries so a
+			-- missing root or a NaN origin can't hang the toggle-off.
+			for _ = 1, 20 do
+				if moveTo(root, origin) then break end
+				task.wait()
+			end
+		end
 		state, target, troot, origin, reload, cameraCFrame, gun, gunTool, voidSpot, waitAnchor =
 			"off", nil, nil, nil, nil, nil, nil, nil, nil, nil
 		trigger.state, trigger.tool, trigger.at = "idle", nil, 0
