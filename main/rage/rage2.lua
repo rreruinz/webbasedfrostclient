@@ -22,8 +22,8 @@
 		rapid.holdToFire, rapid.clearCooldownAttribute
 		bullet.enabled   (no keybind and no other option; the origin offset stays at its default of 3 studs)
 		auto.enabled, auto.targetSource ("Marked" | "Manual"), auto.manualNames (comma separated usernames),
-		auto.selectMode, auto.rotateIntervalMs, auto.switchWeapons, auto.skipEmpty, auto.lookaheadMs, auto.hysteresis,
-		auto.switchIntervalMs, auto.rangeTactical, auto.rangeDoubleBarrel, auto.rangeRevolver
+		auto.selectMode, auto.rotateIntervalMs, auto.switchWeapons, auto.skipEmpty, auto.autoReload, auto.lookaheadMs,
+		auto.hysteresis, auto.switchIntervalMs, auto.rangeTactical, auto.rangeDoubleBarrel, auto.rangeRevolver
 
 	Ported from tabs/rage/rage2.lua of the FrostClient UI (Rapid Fire cooldown patch + hold-to-fire, Bullet Teleport
 	FireServer origin rewrite, Auto Use) with the same game names. NOT ported: Auto Use's Teleport, HvH mode, Roam,
@@ -36,12 +36,18 @@
 	choose the gun whose range fits (predictively, using the target's velocity from rage1), equip it, fire it. No movement
 	of the character at all.
 
+	Auto Reload (auto.autoReload, same steps as hvh.lua): a gun of the ladder with Ammo at 0 is reloaded by equipping it,
+	pressing R and putting it away, but only while Auto Use has nothing it can fire (no target in range, or no usable gun
+	for the target). With Switch Weapons off only the gun in your hand is reloaded (R pressed, nothing equipped or
+	unequipped). A reload that has started finishes first (about a third of a second), so a target that appears
+	meanwhile waits for it. An unfinished reload is tried again after 3 seconds.
+
 	Weapon ladder (tools in the Backpack, names include the brackets): the smallest range that still covers the distance wins:
 		distance <= 65 -> [TacticalShotgun]   <= 95 -> [Double-Barrel SG]   <= 250 -> [Revolver]   (ranges from the panel)
 
 	Game-specific names carried over from the supplied script (NOT re-measured here):
-		GunHandler.GetCanShoot; tool children ShootingCooldown / Ammo / Damage / Range; tool attributes "Cooldown" /
-		"Reloading"; the Activated handler's script source contains "GunClient";
+		GunHandler.GetCanShoot; tool children ShootingCooldown / Ammo / MaxAmmo / Damage / Range; tool attributes "Cooldown" /
+		"Reloading"; the Activated handler's script source contains "GunClient"; R is the reload key;
 		ReplicatedStorage.MainRemotes.MainRemoteEvent:FireServer("ShootGun", _, origin, list, hitPos, hitInstance);
 		the three weapon names above
 	Not measured: how far the server lets a shot's origin move, anti-cheat reaction, the guns' real ranges.
@@ -73,6 +79,7 @@ return function(api)
 			Lookahead = 0.3,
 			Hysteresis = 5,
 			SkipEmpty = true,
+			AutoReload = false,     -- reload an empty gun while there is nothing to fire
 			Weapons = {
 				{ name = "[TacticalShotgun]", range = 65 },
 				{ name = "[Double-Barrel SG]", range = 95 },
@@ -80,6 +87,11 @@ return function(api)
 			},
 		},
 	}
+
+	local RELOAD_EQUIP = 0.1   -- s between equipping a gun and pressing R
+	local RELOAD_HOLD = 0.15   -- s the gun stays equipped after R
+	local RELOAD_TIMEOUT = 3   -- s before an unfinished reload is tried again
+	local KEY_HOLD = 0.1       -- s the simulated R key stays down
 
 	local canPatch = type(getconnections) == "function"
 		and type(debug.getupvalues) == "function"
@@ -333,10 +345,13 @@ return function(api)
 	end
 
 	local requestedAuto, engagedAuto = false, false
+	local reloadJob = nil  -- { name, start, pressed, keepHeld } while Auto Reload is working on a gun
+	local reloadRetry = {} -- [gun name] = os.clock() when it may be tried again
 
 	local function disengageAuto(reason)
 		if not engagedAuto then return end
 		engagedAuto, shared.autoOn = false, false
+		reloadJob = nil
 		if reason then warn("[Frost/Auto] Auto Use stopped: " .. reason) end
 	end
 
@@ -461,9 +476,100 @@ return function(api)
 		auto.mode = #currentTargets() > 0 and "waiting" or "none"
 	end
 
+	-- ---- Auto Reload ----
+	local function pressReloadKey()
+		if UserInputService:GetFocusedTextBox() then return end
+		local ok = pcall(function()
+			local input = game:GetService("VirtualInputManager")
+			input:SendKeyEvent(true, Enum.KeyCode.R, false, game)
+			task.delay(KEY_HOLD, function() input:SendKeyEvent(false, Enum.KeyCode.R, false, game) end)
+		end)
+		-- executor fallback types into the focused window, so only use it while the game has focus
+		if not ok and type(keypress) == "function" and type(keyrelease) == "function"
+			and (type(iswindowactive) ~= "function" or iswindowactive()) then
+			keypress(0x52)
+			task.delay(KEY_HOLD, keyrelease, 0x52)
+		end
+	end
+
+	-- the tool when it is a gun with no ammo that may be reloaded now; nil otherwise
+	local function emptyTool(name, now)
+		local tool = findTool(name)
+		if not tool then return nil end
+		local ammo, max = tool:FindFirstChild("Ammo"), tool:FindFirstChild("MaxAmmo")
+		if not ammo then return nil end
+		if ammo.Value > 0 then
+			reloadRetry[name] = nil
+			return nil
+		end
+		if max and max.Value <= 0 then return nil end
+		if tool:GetAttribute("Reloading") == true then return nil end
+		if (reloadRetry[name] or 0) > now then return nil end
+		return tool
+	end
+
+	-- true when Auto Use can shoot something this frame, so a reload would only get in the way
+	local function canFireNow()
+		if auto.mode ~= "target" then return false end
+		if CONFIG.AutoUse.SwitchWeapons then return auto.weapon ~= nil end
+		return toolUsable(equippedGun())
+	end
+
+	-- equip, press R, put away (or just press R on the held gun with Switch Weapons off); runs once per Heartbeat
+	local function stepAutoReload()
+		local cfg = CONFIG.AutoUse
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not (engagedAuto and cfg.AutoReload and humanoid and humanoid.Health > 0) then
+			reloadJob = nil
+			return
+		end
+		local now = os.clock()
+		if not reloadJob then
+			if canFireNow() then return end
+			local tool = nil
+			if cfg.SwitchWeapons then
+				for _, weapon in ipairs(cfg.Weapons) do
+					tool = emptyTool(weapon.name, now)
+					if tool then break end
+				end
+			else
+				local held = equippedGun()
+				tool = held and emptyTool(held.Name, now) or nil
+			end
+			if not tool then return end
+			reloadJob = { name = tool.Name, start = now, pressed = nil, keepHeld = not cfg.SwitchWeapons }
+		end
+		local job = reloadJob
+		local tool = findTool(job.name)
+		if not tool then
+			reloadJob = nil
+			return
+		end
+		if not job.pressed then
+			if tool.Parent ~= character then
+				if now - job.start > 1 then -- never got into the hand
+					reloadRetry[job.name] = now + RELOAD_TIMEOUT
+					reloadJob = nil
+					return
+				end
+				humanoid:EquipTool(tool)
+				return
+			end
+			if now - job.start >= RELOAD_EQUIP then
+				pressReloadKey()
+				job.pressed = now
+			end
+		elseif now - job.pressed >= RELOAD_HOLD then
+			reloadRetry[job.name] = now + RELOAD_TIMEOUT
+			reloadJob = nil
+			if not job.keepHeld then humanoid:UnequipTools() end
+		end
+	end
+
 	-- Cheap part, runs on RenderStepped, Stepped and Heartbeat: equip and fire.
 	local function actFast()
-		if not engagedAuto or auto.mode ~= "target" then return end
+		if not engagedAuto or auto.mode ~= "target" or reloadJob then return end
 		local character = player.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -511,6 +617,7 @@ return function(api)
 				disengageAuto("Silent Aim, Rapid Fire or Bullet TP was turned off")
 			end
 			acquire()
+			stepAutoReload()
 			actFast()
 		end)),
 		RunService.Stepped:Connect(guarded(actFast)),
@@ -534,6 +641,7 @@ return function(api)
 		end
 		if type(s["auto.switchWeapons"]) == "boolean" then cfg.SwitchWeapons = s["auto.switchWeapons"] end
 		if type(s["auto.skipEmpty"]) == "boolean" then cfg.SkipEmpty = s["auto.skipEmpty"] end
+		if type(s["auto.autoReload"]) == "boolean" then cfg.AutoReload = s["auto.autoReload"] end
 		local lookahead = s["auto.lookaheadMs"]
 		if type(lookahead) == "number" and lookahead >= 0 then cfg.Lookahead = lookahead / 1000 end
 		local hysteresis = s["auto.hysteresis"]
