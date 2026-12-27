@@ -7,6 +7,10 @@
 	It only moves, equips, reloads and fires. Aiming and the shot origin are Silent Aim, Rapid Fire and Bullet TP,
 	which frost_client.lua switches on while HvH is active. Timings are untuned defaults.
 
+	Void hops stay near the target (voidRange studs), happen at most once per voidHopMs, and are skipped whenever
+	the last second of movement plus the planned out-and-back trip would pass maxStudsPerSec. The near-target spots
+	are not skipped (they are the attack) but they count toward that total.
+
 	local hvh = factory({ makeBind = ..., shared = { marks = {} }, hvhChanged = function() end })
 	hvh.Apply(settings)  hvh.Active()  hvh.TargetName()  hvh.State()  hvh.Status()  hvh.Unload()
 ]]
@@ -24,11 +28,12 @@ local STOMP_PARTS = { "UpperTorso", "LowerTorso", "Torso", "Head", "HumanoidRoot
 local RELOAD_EQUIP = 0.1     -- s between equipping a gun and pressing R
 local RELOAD_HOLD = 0.15     -- s the gun stays equipped after R
 local RELOAD_TIMEOUT = 3     -- s before an unfinished reload is tried again
+local BUDGET_WINDOW = 1      -- s over which moved studs are added up
 
 return function(api)
 	local player = Players.LocalPlayer
-	local cfg = { voidMs = 150, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 20000, stompHeight = 3, stompHoldMs = 500, settleMs = 120, tailMs = 150,
-		stompVoid = false }
+	local cfg = { voidMs = 250, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 60, stompHeight = 3, stompHoldMs = 500, settleMs = 120, tailMs = 150,
+		stompVoid = false, voidHopMs = 100, maxStudsPerSec = 300 }
 
 	local active = false
 	local heartbeat = nil
@@ -45,6 +50,9 @@ return function(api)
 	-- at = when we got onto the body (nil while in the void), pressed = when E was sent there
 	local stomp = { target = nil, part = 1, tries = 0, at = nil, pressed = nil, left = 0 }
 	local warned = false
+	local moves = {}             -- { { t, studs } } every teleport of the last BUDGET_WINDOW seconds
+	local voidSpot, voidAt = nil, 0 -- where the current void stay is and when it was chosen
+	local waitAnchor = nil       -- where the void cloud is centred while there is no target body
 
 	local random = Random.new()
 
@@ -213,16 +221,41 @@ return function(api)
 	end
 
 	---------------------------------------------------------------- moving
+	-- every teleport goes through here so its length is counted
 	local function moveTo(root, cframe)
+		local studs = (cframe.Position - root.Position).Magnitude
+		if studs == studs and studs < math.huge then
+			moves[#moves + 1] = { os.clock(), studs }
+		end
 		root.CFrame = cframe
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
 	end
 
-	-- far away and high up; never below, where the game would delete the character
-	local function voidCFrame()
+	-- studs teleported during the last BUDGET_WINDOW seconds
+	local function studsSpent(now)
+		while moves[1] and moves[1][1] < now - BUDGET_WINDOW do table.remove(moves, 1) end
+		local sum = 0
+		for _, m in ipairs(moves) do sum += m[2] end
+		return sum
+	end
+
+	-- a point voidRange studs around the anchor and above it; never below, where the game would delete the character
+	local function voidCFrame(anchor)
 		local r = cfg.voidRange
-		return CFrame.new(random:NextNumber(-r, r), random:NextNumber(r / 2, r), random:NextNumber(-r, r))
+		return CFrame.new(anchor + Vector3.new(random:NextNumber(-r, r), random:NextNumber(r / 2, r), random:NextNumber(-r, r)))
+	end
+
+	-- Stays in the void: picks a new void point at most every voidHopMs, and only if the trip there plus the trip
+	-- back to the anchor still fits the budget; otherwise it does nothing this frame.
+	local function voidHop(root, anchor, now)
+		if voidSpot and now - voidAt < cfg.voidHopMs / 1000 then return end
+		local cf = voidCFrame(anchor)
+		local out = (cf.Position - root.Position).Magnitude
+		local back = (anchor - cf.Position).Magnitude
+		if studsSpent(now) + out + back > cfg.maxStudsPerSec then return end
+		voidSpot, voidAt = cf, now
+		moveTo(root, cf)
 	end
 
 	local function aroundOffset()
@@ -236,7 +269,7 @@ return function(api)
 		local length = (nearPhase and cfg.settleMs + cfg.nearMs + cfg.tailMs or cfg.voidMs) / 1000
 		if now - phaseStart >= length then
 			nearPhase = not nearPhase or cfg.voidMs == 0
-			phaseStart, spot = now, nil
+			phaseStart, spot, voidSpot = now, nil, nil
 		end
 	end
 
@@ -259,7 +292,7 @@ return function(api)
 	end
 
 	-- get onto a part, press E, stay for stompHoldMs (then the void if stompVoid); after STOMP_TRIES presses, next part
-	local function stepStomp(now, root, char)
+	local function stepStomp(now, root, char, anchor)
 		if not stomp.at and (not cfg.stompVoid or now - stomp.left >= cfg.voidMs / 1000) then
 			if stomp.tries >= STOMP_TRIES then
 				stomp.tries = 0
@@ -269,9 +302,10 @@ return function(api)
 		end
 		local part = stomp.at and stompPart(char)
 		if not part then
-			moveTo(root, voidCFrame())
+			voidHop(root, anchor, now)
 			return
 		end
+		voidSpot = nil
 		moveTo(root, CFrame.new(part.Position + Vector3.new(0, cfg.stompHeight, 0)))
 		if not stomp.pressed then
 			if now - stomp.at >= STOMP_SETTLE then
@@ -291,7 +325,7 @@ return function(api)
 		local root = char and char:FindFirstChild("HumanoidRootPart")
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		if not root or not hum or hum.Health <= 0 or effect(player, "Dead") or effect(player, "K.O") then
-			state, origin, reload, cameraCFrame = "down", nil, nil, nil
+			state, origin, reload, cameraCFrame, voidSpot = "down", nil, nil, nil, nil
 			releaseTrigger()
 			return
 		end
@@ -303,17 +337,18 @@ return function(api)
 				origin = nil
 				unequip()
 			end
-			state, reload, cameraCFrame = "idle", nil, nil
+			state, reload, cameraCFrame, voidSpot = "idle", nil, nil, nil
 			return
 		end
 		origin = origin or root.CFrame
 
 		local troot = partsOf(target)
 		if not troot then
+			if state ~= "waiting" then waitAnchor = root.Position end
 			state = "waiting"
 			releaseTrigger()
 			nearPhase, phaseStart = false, 0
-			moveTo(root, voidCFrame())
+			voidHop(root, waitAnchor, now)
 			stepReload(now, false)
 			return
 		end
@@ -328,7 +363,7 @@ return function(api)
 			if stomp.target ~= target then resetStomp(target) end
 			nearPhase, phaseStart, reload = false, 0, nil
 			unequip() -- no gun work while stomping: swapping one in can swallow the E press
-			stepStomp(now, root, target.Character)
+			stepStomp(now, root, target.Character, troot.Position)
 			return
 		end
 
@@ -338,7 +373,7 @@ return function(api)
 			-- hands empty before leaving, so nothing can be fired from the void
 			releaseTrigger()
 			if not stepReload(now, true) then unequip() end
-			moveTo(root, voidCFrame())
+			voidHop(root, troot.Position, now)
 		else
 			if not spot or now - spotAt >= cfg.jumpMs / 1000 then spot, spotAt = aroundOffset(), now end
 			moveTo(root, CFrame.lookAt(troot.Position + spot, troot.Position))
@@ -366,13 +401,16 @@ return function(api)
 		local char = player.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
 		if root and origin then moveTo(root, origin) end
-		state, target, origin, reload, cameraCFrame, gun = "off", nil, nil, nil, nil, nil
+		state, target, origin, reload, cameraCFrame, gun, voidSpot, waitAnchor = "off", nil, nil, nil, nil, nil, nil, nil
 		table.clear(reloading)
+		table.clear(moves)
 		resetStomp(nil)
 	end
 
 	local function start()
 		nearPhase, phaseStart, warned = false, os.clock(), false
+		table.clear(moves)
+		voidSpot, waitAnchor = nil, nil
 		RunService:BindToRenderStep(CAMERA_STEP, Enum.RenderPriority.Camera.Value + 1, function()
 			local camera = workspace.CurrentCamera
 			if camera and cameraCFrame then camera.CFrame = cameraCFrame end
