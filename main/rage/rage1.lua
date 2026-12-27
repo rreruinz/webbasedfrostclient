@@ -12,7 +12,8 @@
 		silent.enabled, silent.key, silent.mode, silent.targetPart, silent.wallCheck, silent.friendMode,
 		silent.knockedCheck (the old "Ignore Ragdolled"), silent.maxDistance (0 = the equipped gun's Range)
 		FOV circle: silent.fovVisible, silent.fovRadius (px, also the targeting radius), silent.fovFollowCursor,
-		silent.fovOnlyWithGun, silent.fovFilled, silent.fovOpacity (percent), silent.fovColor ("#rrggbb")
+		silent.fovOnlyWithGun, silent.fovFilled, silent.fovOpacity (percent), silent.fovColor ("#rrggbb"),
+		silent.fovSyncEsp (true: the circle takes the live Name ESP colour, animation included, instead of fovColor)
 
 	Ported from tabs/rage/rage1.lua of the FrostClient UI (Silent Aim, target pick, prediction, FOV circle) with the
 	same game names. The UI's medic features and Auto Use link are not part of this module. Prediction uses the UI's
@@ -21,6 +22,9 @@
 	Auto Use contract with rage2.lua (api.shared): this module sets shared.select (live { Mode, RotateInterval }),
 	shared.aimOn, shared.pickMarked(origin, range) and shared.velocityOf(part) while Silent Aim is installed; it reads
 	shared.getTargets() (players Auto Use shoots at) and shared.autoOn (prefer those players over the FOV pick).
+
+	FOV colour sync: it reads shared.getEspColor() (set by frost_client.lua from esp.lua) every frame while
+	silent.fovSyncEsp is on. Without that function, or before esp.lua has produced a colour, it uses silent.fovColor.
 
 	The FOV circle exists only while Silent Aim is installed (same as the UI): with key mode Hold or Toggle it is drawn
 	only while the key has switched Silent Aim on. It uses the Drawing library when the executor has it, otherwise a
@@ -52,6 +56,7 @@ return function(api)
 		FOV = {
 			Radius = 200, FollowCursor = false, Visible = false, OnlyWhenGunEquipped = false,
 			Opacity = 0.45, Thickness = 1.5, Filled = false, FillOpacity = 0.08, Color = Color3.new(0, 0, 0),
+			SyncEsp = false,             -- true: the circle follows the live Name ESP colour
 		},
 		Ragdoll = { HumanoidStates = true, BallSocketConstraints = true },
 		Select = { Mode = "Nearest", RotateInterval = 2.5 }, -- Auto Use's multi-target pick; written by rage2.lua
@@ -412,6 +417,7 @@ return function(api)
 	end
 
 	-- ====== FOV circle: Drawing library when present, otherwise a ScreenGui ring (same as the UI's rage1.lua) ======
+	-- style(fov, color): color is the colour to draw with (fov.Color when nil)
 	local function createCircle()
 		if type(Drawing) == "table" and type(Drawing.new) == "function" then
 			local okDraw, circle = pcall(Drawing.new, "Circle")
@@ -419,8 +425,8 @@ return function(api)
 				circle.NumSides = 64
 				circle.Visible = false
 				return {
-					style = function(fov)
-						circle.Color = fov.Color
+					style = function(fov, color)
+						circle.Color = color or fov.Color
 						circle.Thickness = fov.Thickness
 						circle.Filled = fov.Filled
 						circle.Transparency = fov.Filled and fov.FillOpacity or fov.Opacity -- Drawing: 1 = opaque
@@ -456,10 +462,11 @@ return function(api)
 			gui.Parent = player:WaitForChild("PlayerGui")
 		end
 		return {
-			style = function(fov)
-				frame.BackgroundColor3 = fov.Color
+			style = function(fov, color)
+				local c = color or fov.Color
+				frame.BackgroundColor3 = c
 				frame.BackgroundTransparency = fov.Filled and (1 - fov.FillOpacity) or 1
-				stroke.Color = fov.Color
+				stroke.Color = c
 				stroke.Thickness = fov.Thickness
 				stroke.Transparency = 1 - fov.Opacity
 				stroke.Enabled = not fov.Filled
@@ -475,8 +482,22 @@ return function(api)
 		}
 	end
 
+	-- the colour the circle should have right now: the live Name ESP colour when synced and available,
+	-- otherwise the panel's FOV Color
+	local function liveColor()
+		local fov = CONFIG.FOV
+		if fov.SyncEsp and type(shared.getEspColor) == "function" then
+			local ok, color = pcall(shared.getEspColor)
+			if ok and typeof(color) == "Color3" then return color end
+		end
+		return fov.Color
+	end
+
 	local function restyle()
-		if session then session.circle.style(CONFIG.FOV) end
+		if session then
+			session.color = liveColor()
+			session.circle.style(CONFIG.FOV, session.color)
+		end
 	end
 
 	-- ====== install / uninstall ======
@@ -522,9 +543,10 @@ return function(api)
 		GunHandler, MainModule = gun, main
 		original = { GetAim = gun.GetAim, Trace = gun.Trace, ViewData = gun.ViewData }
 
-		local current = { connections = {}, circle = createCircle() }
+		local current = { connections = {}, circle = createCircle(), color = nil }
 		session = current
-		current.circle.style(CONFIG.FOV)
+		current.color = liveColor()
+		current.circle.style(CONFIG.FOV, current.color)
 		GunHandler.GetAim = wrappedGetAim
 		GunHandler.Trace = wrappedTrace
 		GunHandler.ViewData = wrappedViewData
@@ -535,6 +557,11 @@ return function(api)
 			if not camera then
 				current.circle.update(Vector2.zero, fov.Radius, false)
 				return
+			end
+			local color = liveColor()
+			if color ~= current.color then
+				current.color = color
+				current.circle.style(fov, color)
 			end
 			local visible = fov.Visible and (not fov.OnlyWhenGunEquipped or equippedGun() ~= nil)
 			current.circle.update(fovCenter(camera), fov.Radius, visible)
@@ -591,6 +618,7 @@ return function(api)
 		if type(opacity) == "number" and opacity == opacity then fov.Opacity = math.clamp(opacity / 100, 0.05, 1) end
 		local color = parseHex(s["silent.fovColor"])
 		if color then fov.Color = color end
+		if type(s["silent.fovSyncEsp"]) == "boolean" then fov.SyncEsp = s["silent.fovSyncEsp"] end
 		restyle()
 
 		bind.Set(s["silent.enabled"] == true, s["silent.key"], s["silent.mode"])
