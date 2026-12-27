@@ -3,7 +3,7 @@
 	HvH: hunts the players marked "target" on the panel. Fetched by frost_client.lua.
 	  waiting (target dead / not spawned)  void spam and reload every gun that is not full
 	  fighting (target alive)              alternate void and random spots around the target; fire only when near
-	  stomping (target knocked)            alternate void and on the target's body; press E when there
+	  stomping (target knocked)            stay on the target's body and press E (stompVoid: void between presses)
 	It only moves, equips, reloads and fires. Aiming and the shot origin are Silent Aim, Rapid Fire and Bullet TP,
 	which frost_client.lua switches on while HvH is active. Timings are untuned defaults.
 
@@ -17,16 +17,18 @@ local UserInputService = game:GetService("UserInputService")
 
 local GUNS = { "[Double-Barrel SG]", "[TacticalShotgun]", "[Revolver]" }
 local CAMERA_STEP = "FrostHvH"
-local SETTLE = 0.05          -- s at a near spot before firing or stomping, so the server has the position
+local STOMP_SETTLE = 0.1     -- s on the body before E, so the server has the position
+local KEY_HOLD = 0.1         -- s a simulated key stays down
 local STOMP_TRIES = 3        -- E presses on one body part before moving to the next
-local STOMP_PARTS = { "Head", "UpperTorso", "LowerTorso", "Torso", "HumanoidRootPart", "LeftFoot", "RightFoot", "LeftHand", "RightHand" }
+local STOMP_PARTS = { "UpperTorso", "LowerTorso", "Torso", "Head", "HumanoidRootPart", "LeftFoot", "RightFoot", "LeftHand", "RightHand" }
 local RELOAD_EQUIP = 0.1     -- s between equipping a gun and pressing R
 local RELOAD_HOLD = 0.15     -- s the gun stays equipped after R
 local RELOAD_TIMEOUT = 3     -- s before an unfinished reload is tried again
 
 return function(api)
 	local player = Players.LocalPlayer
-	local cfg = { voidMs = 150, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 20000, stompHeight = 3, stompHoldMs = 350 }
+	local cfg = { voidMs = 150, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 20000, stompHeight = 3, stompHoldMs = 500, settleMs = 120, tailMs = 150,
+		stompVoid = false }
 
 	local active = false
 	local heartbeat = nil
@@ -94,13 +96,13 @@ return function(api)
 		local ok = pcall(function()
 			local input = game:GetService("VirtualInputManager")
 			input:SendKeyEvent(true, keyCode, false, game)
-			input:SendKeyEvent(false, keyCode, false, game)
+			task.delay(KEY_HOLD, function() input:SendKeyEvent(false, keyCode, false, game) end)
 		end)
 		-- executor fallback types into the focused window, so only use it while the game has focus
 		if not ok and type(keypress) == "function" and type(keyrelease) == "function"
 			and (type(iswindowactive) ~= "function" or iswindowactive()) then
 			keypress(virtualKey)
-			task.delay(0.02, keyrelease, virtualKey)
+			task.delay(KEY_HOLD, keyrelease, virtualKey)
 		end
 	end
 
@@ -230,7 +232,8 @@ return function(api)
 	end
 
 	local function stepPhase(now)
-		local length = (nearPhase and cfg.nearMs or cfg.voidMs) / 1000
+		-- an attack is: settle (server catches up), fire for nearMs, stay for tailMs (last shot gets processed)
+		local length = (nearPhase and cfg.settleMs + cfg.nearMs + cfg.tailMs or cfg.voidMs) / 1000
 		if now - phaseStart >= length then
 			nearPhase = not nearPhase or cfg.voidMs == 0
 			phaseStart, spot = now, nil
@@ -255,9 +258,9 @@ return function(api)
 		return nil
 	end
 
-	-- get onto a part, press E, stay for stompHoldMs, go back to the void; after STOMP_TRIES presses, next part
+	-- get onto a part, press E, stay for stompHoldMs (then the void if stompVoid); after STOMP_TRIES presses, next part
 	local function stepStomp(now, root, char)
-		if not stomp.at and now - stomp.left >= cfg.voidMs / 1000 then
+		if not stomp.at and (not cfg.stompVoid or now - stomp.left >= cfg.voidMs / 1000) then
 			if stomp.tries >= STOMP_TRIES then
 				stomp.tries = 0
 				stomp.part = stomp.part % #STOMP_PARTS + 1
@@ -271,7 +274,7 @@ return function(api)
 		end
 		moveTo(root, CFrame.new(part.Position + Vector3.new(0, cfg.stompHeight, 0)))
 		if not stomp.pressed then
-			if now - stomp.at >= SETTLE and not reload then -- not while a gun is being swapped in
+			if now - stomp.at >= STOMP_SETTLE then
 				pressKey(Enum.KeyCode.E, 0x45)
 				stomp.pressed = now
 				stomp.tries += 1
@@ -309,6 +312,7 @@ return function(api)
 		if not troot then
 			state = "waiting"
 			releaseTrigger()
+			nearPhase, phaseStart = false, 0
 			moveTo(root, voidCFrame())
 			stepReload(now, false)
 			return
@@ -316,35 +320,38 @@ return function(api)
 
 		-- the camera stays on the target so Silent Aim finds it at the screen centre
 		cameraCFrame = CFrame.lookAt(troot.Position + Vector3.new(0, 4, 10), troot.Position)
-		stepPhase(now)
-		local settled = nearPhase and now - phaseStart >= SETTLE
 
 		if not effect(target, "K.O") then
 			resetStomp(nil) -- the next knock starts at the head again
 		else
 			state = "stomping"
-			releaseTrigger()
 			if stomp.target ~= target then resetStomp(target) end
-			stepReload(now, false)
+			nearPhase, phaseStart, reload = false, 0, nil
+			unequip() -- no gun work while stomping: swapping one in can swallow the E press
 			stepStomp(now, root, target.Character)
 			return
 		end
 
 		state = "fighting"
-		if nearPhase then
+		stepPhase(now)
+		if not nearPhase then
+			-- hands empty before leaving, so nothing can be fired from the void
+			releaseTrigger()
+			if not stepReload(now, true) then unequip() end
+			moveTo(root, voidCFrame())
+		else
 			if not spot or now - spotAt >= cfg.jumpMs / 1000 then spot, spotAt = aroundOffset(), now end
 			moveTo(root, CFrame.lookAt(troot.Position + spot, troot.Position))
-		else
-			moveTo(root, voidCFrame())
-		end
-
-		if stepReload(now, true) then return end
-		local tool = holdGun(now)
-		if triggerDown then
-			releaseTrigger() -- press and release on alternate frames so semi-automatic guns fire again
-		elseif tool and settled and tool.Parent == char then
-			tool:Activate()
-			triggerDown = tool
+			if stepReload(now, true) then return end
+			local tool = holdGun(now)
+			local since = (now - phaseStart) * 1000
+			local window = since >= cfg.settleMs and since < cfg.settleMs + cfg.nearMs
+			if triggerDown then
+				releaseTrigger() -- press and release on alternate frames so semi-automatic guns fire again
+			elseif window and tool and tool.Parent == char then
+				tool:Activate()
+				triggerDown = tool
+			end
 		end
 	end
 
@@ -390,7 +397,7 @@ return function(api)
 	function module.Apply(s)
 		for key in pairs(cfg) do
 			local v = s["hvh." .. key]
-			if type(v) == "number" then cfg[key] = v end
+			if type(v) == type(cfg[key]) then cfg[key] = v end
 		end
 		bind.Set(s["hvh.enabled"] == true, s["hvh.key"], s["hvh.mode"])
 	end
