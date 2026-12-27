@@ -3,7 +3,7 @@
 	HvH: hunts the players marked "target" on the panel. Fetched by frost_client.lua.
 	  waiting (target dead / not spawned)  void spam and reload every gun that is not full
 	  fighting (target alive)              alternate void and random spots around the target; fire only when near
-	  stomping (target knocked)            alternate void and above the target's head; press E when there
+	  stomping (target knocked)            alternate void and on the target's body; press E when there
 	It only moves, equips, reloads and fires. Aiming and the shot origin are Silent Aim, Rapid Fire and Bullet TP,
 	which frost_client.lua switches on while HvH is active. Timings are untuned defaults.
 
@@ -18,14 +18,15 @@ local UserInputService = game:GetService("UserInputService")
 local GUNS = { "[Double-Barrel SG]", "[TacticalShotgun]", "[Revolver]" }
 local CAMERA_STEP = "FrostHvH"
 local SETTLE = 0.05          -- s at a near spot before firing or stomping, so the server has the position
-local STOMP_EVERY = 0.15     -- s between E presses
+local STOMP_TRIES = 3        -- E presses on one body part before moving to the next
+local STOMP_PARTS = { "Head", "UpperTorso", "LowerTorso", "Torso", "HumanoidRootPart", "LeftFoot", "RightFoot", "LeftHand", "RightHand" }
 local RELOAD_EQUIP = 0.1     -- s between equipping a gun and pressing R
 local RELOAD_HOLD = 0.15     -- s the gun stays equipped after R
 local RELOAD_TIMEOUT = 3     -- s before an unfinished reload is tried again
 
 return function(api)
 	local player = Players.LocalPlayer
-	local cfg = { voidMs = 150, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 20000, stompHeight = 3 }
+	local cfg = { voidMs = 150, nearMs = 150, radius = 8, jumpMs = 30, swapMs = 600, voidRange = 20000, stompHeight = 3, stompHoldMs = 350 }
 
 	local active = false
 	local heartbeat = nil
@@ -39,7 +40,8 @@ return function(api)
 	local reload = nil           -- { name, start, pressed }
 	local reloading = {}         -- [gun name] = os.clock() when it may be retried
 	local triggerDown = nil      -- tool we called Activate on
-	local lastStomp = 0
+	-- at = when we got onto the body (nil while in the void), pressed = when E was sent there
+	local stomp = { target = nil, part = 1, tries = 0, at = nil, pressed = nil, left = 0 }
 	local warned = false
 
 	local random = Random.new()
@@ -235,6 +237,50 @@ return function(api)
 		end
 	end
 
+	---------------------------------------------------------------- stomping
+	local function resetStomp(who)
+		stomp.target, stomp.part, stomp.tries, stomp.at, stomp.pressed, stomp.left = who, 1, 0, nil, nil, 0
+	end
+
+	-- the body part to stand on; names the character does not have are skipped
+	local function stompPart(char)
+		for i = 0, #STOMP_PARTS - 1 do
+			local index = (stomp.part - 1 + i) % #STOMP_PARTS + 1
+			local part = char:FindFirstChild(STOMP_PARTS[index])
+			if part and part:IsA("BasePart") then
+				stomp.part = index
+				return part
+			end
+		end
+		return nil
+	end
+
+	-- get onto a part, press E, stay for stompHoldMs, go back to the void; after STOMP_TRIES presses, next part
+	local function stepStomp(now, root, char)
+		if not stomp.at and now - stomp.left >= cfg.voidMs / 1000 then
+			if stomp.tries >= STOMP_TRIES then
+				stomp.tries = 0
+				stomp.part = stomp.part % #STOMP_PARTS + 1
+			end
+			stomp.at, stomp.pressed = now, nil
+		end
+		local part = stomp.at and stompPart(char)
+		if not part then
+			moveTo(root, voidCFrame())
+			return
+		end
+		moveTo(root, CFrame.new(part.Position + Vector3.new(0, cfg.stompHeight, 0)))
+		if not stomp.pressed then
+			if now - stomp.at >= SETTLE and not reload then -- not while a gun is being swapped in
+				pressKey(Enum.KeyCode.E, 0x45)
+				stomp.pressed = now
+				stomp.tries += 1
+			end
+		elseif now - stomp.pressed >= cfg.stompHoldMs / 1000 then
+			stomp.at, stomp.left = nil, now
+		end
+	end
+
 	---------------------------------------------------------------- one frame
 	local function step()
 		local now = os.clock()
@@ -259,7 +305,7 @@ return function(api)
 		end
 		origin = origin or root.CFrame
 
-		local troot, thead = partsOf(target)
+		local troot = partsOf(target)
 		if not troot then
 			state = "waiting"
 			releaseTrigger()
@@ -273,19 +319,14 @@ return function(api)
 		stepPhase(now)
 		local settled = nearPhase and now - phaseStart >= SETTLE
 
-		if effect(target, "K.O") then
+		if not effect(target, "K.O") then
+			resetStomp(nil) -- the next knock starts at the head again
+		else
 			state = "stomping"
 			releaseTrigger()
-			if nearPhase then
-				moveTo(root, CFrame.new(thead.Position + Vector3.new(0, cfg.stompHeight, 0)))
-				if settled and now - lastStomp >= STOMP_EVERY then
-					lastStomp = now
-					pressKey(Enum.KeyCode.E, 0x45)
-				end
-			else
-				moveTo(root, voidCFrame())
-			end
+			if stomp.target ~= target then resetStomp(target) end
 			stepReload(now, false)
+			stepStomp(now, root, target.Character)
 			return
 		end
 
@@ -320,6 +361,7 @@ return function(api)
 		if root and origin then moveTo(root, origin) end
 		state, target, origin, reload, cameraCFrame, gun = "off", nil, nil, nil, nil, nil
 		table.clear(reloading)
+		resetStomp(nil)
 	end
 
 	local function start()
