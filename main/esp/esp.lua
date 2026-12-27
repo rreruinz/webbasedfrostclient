@@ -18,8 +18,10 @@
 	                  ReconcileHz, ThemeColors, FriendlyColor, TargetColor, the suffixes and the health/tool options are read live,
 	                  Font, TextSize, Outline, Lowercase and the offsets apply to labels created afterwards
 	  Marks           { [userId string] = "friendly" | "target" }; fill it to colour players, neutral = absent
-	  Start(parent, reparent)   parent: the ScreenGui the labels go into; reparent: optional function that puts that
+	  Start(parent, reparent)   parent: the ScreenGui the labels are parented to; reparent: optional function that puts that
 	                  ScreenGui back where it belongs if something removed it
+	  GetColor()      the current colour of the cycle (the one unmarked players' names have), or nil before the first
+	                  update and after Unload; the FOV circle of rage1.lua follows it when "Sync FOV With ESP Color" is on
 	  Unload()        removes every label and disconnects everything
 ]]
 
@@ -393,13 +395,19 @@ local function Start(parentGui, reparentFn)
 	end)
 end
 
+local function GetColor()
+	if running then return espColor end
+	return nil
+end
+
 local function Unload()
 	if not running then return end
 	running = false
+	espColor = nil
 	for _, c in ipairs(conns) do c:Disconnect() end
 	table.clear(conns)
 	for plr in pairs(entries) do removePlayer(plr) end
 	holder, reparent = nil, nil
 end
 
-return { Config = ESP, Marks = marks, Start = Start, Unload = Unload }
+return { Config = ESP, Marks = marks, Start = Start, GetColor = GetColor, Unload = Unload }
