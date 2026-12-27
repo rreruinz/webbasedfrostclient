@@ -23,6 +23,10 @@
 	on a bare repeated Activate(). The hold/gap split assumes a release is needed (the safer assumption); if testing
 	shows it is not, set triggerHoldMs very low (it still works, just wastes a little time holding) or try 0.
 
+	Safe mode (new, hvh.safeMode): every teleport is limited per call (safeHopStuds) and per rolling window
+	(safeWindowStuds in safeWindowMs), so a far target is approached over seconds instead of one huge jump. The
+	limits are uncalibrated guesses; see the cfg comments. Off by default, behaviour with it off is unchanged.
+
 	Void hops stay near the target (voidRange studs), happen at most once per voidHopMs, and are skipped whenever
 	the last second of movement plus the planned out-and-back trip would pass maxStudsPerSec. The near-target spots
 	are not skipped (they are the attack) but they count toward that total.
@@ -54,6 +58,14 @@ return function(api)
 		triggerHoldMs = 25, -- how long each Activate is held before Deactivate (see header: assumes a release is needed)
 		fireGapMs = 10,     -- minimum gap after a release before the next Activate; lower = faster, both are untuned
 		maxJumpStuds = 500, -- longest single teleport moveTo() will take in one call; 0 = no cap. See moveTo below.
+		-- Safe mode (see moveTo): every teleport is limited to safeHopStuds per call AND to safeWindowStuds of total
+		-- path inside any rolling safeWindowMs. All three numbers are UNCALIBRATED guesses: the only measured data is
+		-- that ~800 studs in 0.22s was flagged. Lower safeWindowStuds until the kicks stop.
+		safeMode = false,
+		safeHopStuds = 20,     -- longest single teleport while safe mode is on
+		safeWindowMs = 300,    -- rolling window the budget is counted over (1000 max); keep it >= the detector's window
+		safeWindowStuds = 40,  -- most studs of teleport path allowed inside that window (40 per 0.3s is ~133 studs/s)
+		safeVoidRange = 25,    -- void hops stay this close to the target at most (replaces voidRange while safe)
 	}
 
 	local active = false
@@ -265,6 +277,17 @@ return function(api)
 	end
 
 	---------------------------------------------------------------- moving
+	-- studs teleported during the last `window` seconds (default and maximum BUDGET_WINDOW)
+	local function studsSpent(now, window)
+		while moves[1] and moves[1][1] < now - BUDGET_WINDOW do table.remove(moves, 1) end
+		local from = now - math.min(window or BUDGET_WINDOW, BUDGET_WINDOW)
+		local sum = 0
+		for _, m in ipairs(moves) do
+			if m[1] >= from then sum += m[2] end
+		end
+		return sum
+	end
+
 	-- Every teleport goes through here, which does two things: counts its length for the budget below, and caps
 	-- a single hop at maxJumpStuds (0 = no cap). A hop longer than that would show up to the server as one huge
 	-- instant jump, which is the shape of move an anti-cheat teleport check looks for and can get the account
@@ -273,34 +296,41 @@ return function(api)
 	-- much the same destination, so the rest of the distance is covered over the following tick or two instead of
 	-- in one step. A caller that only means to call this once (the two "return to origin" spots below) has to
 	-- keep calling it until it reports arrival; it returns true once the full distance has been covered.
+	-- Safe mode (cfg.safeMode): a single call moves at most safeHopStuds, and never more than what is left of the
+	-- safeWindowStuds budget for the last safeWindowMs. When the budget is empty the call does nothing and returns
+	-- false, so every caller (they all re-call every tick) simply advances as budget frees up. Since the path length
+	-- inside any window is bounded, the net distance the server can see between two positions inside it is too;
+	-- that is the quantity a "moved N studs in T s" check measures. Cost: reaching a far target takes seconds.
 	local function moveTo(root, cframe)
+		local now = os.clock()
 		local delta = cframe.Position - root.Position
 		local studs = delta.Magnitude
 		if not (studs == studs and studs < math.huge) then return true end -- NaN/inf target: nothing sane to do
 		local cap = cfg.maxJumpStuds
-		if cap and cap > 0 and studs > cap then
+		cap = (cap and cap > 0) and cap or math.huge
+		if cfg.safeMode then
+			local room = cfg.safeWindowStuds - studsSpent(now, cfg.safeWindowMs / 1000)
+			cap = math.min(cap, cfg.safeHopStuds, room)
+			if cap < studs and cap < 1 then return false end -- budget spent: wait for it to free up
+		end
+		if studs > cap then
 			cframe = CFrame.new(root.Position + delta.Unit * cap) * (cframe - cframe.Position)
 			studs = cap
 		end
-		moves[#moves + 1] = { os.clock(), studs }
+		moves[#moves + 1] = { now, studs }
 		root.CFrame = cframe
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
 		return studs >= delta.Magnitude - 0.05
 	end
 
-	-- studs teleported during the last BUDGET_WINDOW seconds
-	local function studsSpent(now)
-		while moves[1] and moves[1][1] < now - BUDGET_WINDOW do table.remove(moves, 1) end
-		local sum = 0
-		for _, m in ipairs(moves) do sum += m[2] end
-		return sum
-	end
-
 	-- a point voidRange studs around the anchor and above it; never below, where the game would delete the character
+	local function voidOffset()
+		local r = cfg.safeMode and math.min(cfg.voidRange, cfg.safeVoidRange) or cfg.voidRange
+		return Vector3.new(random:NextNumber(-r, r), random:NextNumber(r / 2, r), random:NextNumber(-r, r))
+	end
 	local function voidCFrame(anchor)
-		local r = cfg.voidRange
-		return CFrame.new(anchor + Vector3.new(random:NextNumber(-r, r), random:NextNumber(r / 2, r), random:NextNumber(-r, r)))
+		return CFrame.new(anchor + voidOffset())
 	end
 
 	-- Stays in the void: picks a new void point at most every voidHopMs, and only if the trip there plus the trip
@@ -316,6 +346,22 @@ return function(api)
 		return (cap and cap > 0) and math.min(studs, cap) or studs
 	end
 	local function voidHop(root, anchor, now)
+		if cfg.safeMode then
+			-- voidSpot is a Vector3 offset from the anchor here, so a moving target is followed and a far one is
+			-- approached in budgeted steps; a new offset is only picked once the last one was reached.
+			if typeof(voidSpot) ~= "Vector3" then voidSpot, voidAt = nil, 0 end
+			if voidSpot then
+				if voidAt == 0 then
+					if moveTo(root, CFrame.new(anchor + voidSpot)) then voidAt = now end
+					return
+				end
+				if now - voidAt < cfg.voidHopMs / 1000 then return end
+			end
+			voidSpot, voidAt = voidOffset(), 0
+			if moveTo(root, CFrame.new(anchor + voidSpot)) then voidAt = now end
+			return
+		end
+		if typeof(voidSpot) ~= "CFrame" then voidSpot = nil end
 		if voidSpot and now - voidAt < cfg.voidHopMs / 1000 then return end
 		local cf = voidCFrame(anchor)
 		local out = cappedDistance((cf.Position - root.Position).Magnitude)
@@ -377,7 +423,10 @@ return function(api)
 			return
 		end
 		voidSpot = nil
-		moveTo(root, CFrame.new(part.Position + Vector3.new(0, cfg.stompHeight, 0)))
+		local arrived = moveTo(root, CFrame.new(part.Position + Vector3.new(0, cfg.stompHeight, 0)))
+		if cfg.safeMode and not arrived and not stomp.pressed then
+			stomp.at = now -- still travelling in budgeted steps: the settle time before E only starts on the body
+		end
 		if not stomp.pressed then
 			if now - stomp.at >= STOMP_SETTLE then
 				pressKey(Enum.KeyCode.E, 0x45)
@@ -465,6 +514,10 @@ return function(api)
 				if stepReload(now, true) then return end
 				local since = (now - phaseStart) * 1000
 				local window = since >= cfg.settleMs and since < cfg.settleMs + cfg.nearMs
+				-- safe mode approaches in budgeted steps, so do not spend ammo until actually next to the target
+				if window and cfg.safeMode and (root.Position - troot.Position).Magnitude > cfg.radius + 6 then
+					window = false
+				end
 				if window then
 					tryFire(now, char, gunTool)
 				elseif trigger.state == "down" then
@@ -489,8 +542,16 @@ return function(api)
 			-- stop() only runs once, so a trip home over maxJumpStuds needs its own small retry loop here (think()
 			-- isn't ticking any more to do it): take capped hops a frame apart until arrived, capped tries so a
 			-- missing root or a NaN origin can't hang the toggle-off.
-			for _ = 1, 20 do
+			-- safe mode covers the distance in budgeted steps, so it gets a time limit instead of 20 tries
+			local deadline, tries = os.clock() + 20, 0
+			while root.Parent do
 				if moveTo(root, origin) then break end
+				tries += 1
+				if cfg.safeMode then
+					if os.clock() > deadline then break end
+				elseif tries >= 20 then
+					break
+				end
 				task.wait()
 			end
 		end
