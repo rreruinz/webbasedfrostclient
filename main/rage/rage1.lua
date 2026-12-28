@@ -493,11 +493,52 @@ return function(api)
 		return fov.Color
 	end
 
+	-- The circle is owned by the module, not by the Silent Aim session: it shows whenever "Show FOV" is on, even
+	-- with Silent Aim off, in Hold/Toggle mode before the key is pressed, or when the GunHandler hooks failed to install.
+	local fovCircle = { circle = nil, color = nil, conn = nil, warned = false }
+
 	local function restyle()
-		if session then
-			session.color = liveColor()
-			session.circle.style(CONFIG.FOV, session.color)
+		if fovCircle.circle then
+			fovCircle.color = liveColor()
+			fovCircle.circle.style(CONFIG.FOV, fovCircle.color)
 		end
+	end
+
+	local function stopFov()
+		if fovCircle.conn then fovCircle.conn:Disconnect() end
+		if fovCircle.circle then fovCircle.circle.destroy() end
+		fovCircle.conn, fovCircle.circle, fovCircle.color = nil, nil, nil
+	end
+
+	local function ensureFov()
+		if fovCircle.circle then return end
+		local ok, circle = pcall(createCircle)
+		if not ok or not circle then
+			if not fovCircle.warned then
+				fovCircle.warned = true
+				warn("[Frost/Silent] could not create the FOV circle: " .. tostring(circle))
+			end
+			return
+		end
+		fovCircle.circle = circle
+		restyle()
+		fovCircle.conn = RunService.RenderStepped:Connect(function()
+			local c = fovCircle.circle
+			if not c then return end
+			local camera = workspace.CurrentCamera
+			local fov = CONFIG.FOV
+			if not camera then
+				c.update(Vector2.zero, fov.Radius, false)
+				return
+			end
+			local color = liveColor()
+			if color ~= fovCircle.color then
+				fovCircle.color = color
+				c.style(fov, color)
+			end
+			local visible = fov.Visible and (not fov.OnlyWhenGunEquipped or equippedGun() ~= nil)
+			c.update(fovCenter(camera), fov.Radius, visible)
+		end)
 	end
 
 	-- ====== install / uninstall ======
@@ -521,7 +562,6 @@ return function(api)
 		shared.velocityOf = nil
 		selected.player = nil
 		for _, connection in ipairs(current.connections) do connection:Disconnect() end
-		current.circle.destroy()
 		if GunHandler.GetAim == wrappedGetAim then GunHandler.GetAim = original.GetAim end
 		if GunHandler.Trace == wrappedTrace then GunHandler.Trace = original.Trace end
 		if GunHandler.ViewData == wrappedViewData then GunHandler.ViewData = original.ViewData end
@@ -543,29 +583,12 @@ return function(api)
 		GunHandler, MainModule = gun, main
 		original = { GetAim = gun.GetAim, Trace = gun.Trace, ViewData = gun.ViewData }
 
-		local current = { connections = {}, circle = createCircle(), color = nil }
+		local current = { connections = {} }
 		session = current
-		current.color = liveColor()
-		current.circle.style(CONFIG.FOV, current.color)
 		GunHandler.GetAim = wrappedGetAim
 		GunHandler.Trace = wrappedTrace
 		GunHandler.ViewData = wrappedViewData
 
-		table.insert(current.connections, RunService.RenderStepped:Connect(function()
-			local camera = workspace.CurrentCamera
-			local fov = CONFIG.FOV
-			if not camera then
-				current.circle.update(Vector2.zero, fov.Radius, false)
-				return
-			end
-			local color = liveColor()
-			if color ~= current.color then
-				current.color = color
-				current.circle.style(fov, color)
-			end
-			local visible = fov.Visible and (not fov.OnlyWhenGunEquipped or equippedGun() ~= nil)
-			current.circle.update(fovCenter(camera), fov.Radius, visible)
-		end))
 		table.insert(current.connections, RunService.Heartbeat:Connect(function()
 			updateTracks(os.clock())
 		end))
@@ -619,6 +642,7 @@ return function(api)
 		local color = parseHex(s["silent.fovColor"])
 		if color then fov.Color = color end
 		if type(s["silent.fovSyncEsp"]) == "boolean" then fov.SyncEsp = s["silent.fovSyncEsp"] end
+		if fov.Visible then ensureFov() end
 		restyle()
 
 		bind.Set(s["silent.enabled"] == true, s["silent.key"], s["silent.mode"])
@@ -631,6 +655,7 @@ return function(api)
 	function module.Unload()
 		bind.Destroy()
 		uninstall()
+		stopFov()
 	end
 
 	return module
