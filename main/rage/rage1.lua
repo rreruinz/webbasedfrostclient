@@ -47,18 +47,6 @@ return function(api)
 	local shared = api.shared
 	local player = Players.LocalPlayer
 
-	-- Debug: prints with print (not warn). Off with getgenv().FROST_DEBUG = false before running the script.
-	local BUILD = "fov-4"
-	local function debugOn()
-		local ok, genv = pcall(function() return getgenv() end)
-		return not (ok and type(genv) == "table" and genv.FROST_DEBUG == false)
-	end
-	local function dbg(text)
-		if debugOn() then print("[Frost/Silent][dbg] " .. text) end
-	end
-	local applyCalls, unloaded, lastApplyLine = 0, false, ""
-	dbg(("rage1.lua loaded, build %s, Drawing=%s, gethui=%s, player=%s"):format(
-		BUILD, tostring(type(Drawing) == "table"), tostring(type(gethui) == "function"), tostring(player and player.Name)))
 
 	local CONFIG = {
 		TargetPart = "HumanoidRootPart", -- falls back to LowerTorso / HumanoidRootPart / UpperTorso / Head
@@ -452,9 +440,6 @@ return function(api)
 					destroy = function()
 						pcall(function() circle:Remove() end)
 					end,
-					info = function()
-						return ("Drawing visible=%s pos=%s radius=%s"):format(tostring(circle.Visible), tostring(circle.Position), tostring(circle.Radius))
-					end,
 				}
 			end
 		end
@@ -500,11 +485,6 @@ return function(api)
 			end,
 			destroy = function()
 				gui:Destroy()
-			end,
-			info = function()
-				return ("ScreenGui parent=%s frameVisible=%s abspos=%s abssize=%s"):format(
-					tostring(gui.Parent and gui.Parent:GetFullName() or "nil"), tostring(frame.Visible),
-					tostring(frame.AbsolutePosition), tostring(frame.AbsoluteSize))
 			end,
 		}
 	end
@@ -554,12 +534,10 @@ return function(api)
 			if not fovCircle.warned then
 				fovCircle.warned = true
 				warn("[Frost/Silent] could not create the FOV circle: " .. tostring(circle or "no ScreenGui and no Drawing library"))
-				dbg("circle creation FAILED: " .. tostring(circle or "no ScreenGui and no Drawing library"))
 			end
 			return
 		end
 		fovCircle.circle = circle
-		print("[Frost/Silent] FOV circle created (" .. tostring(circle.kind) .. ", radius " .. tostring(CONFIG.FOV.Radius) .. ")")
 		restyle()
 		fovCircle.conn = RunService.RenderStepped:Connect(function()
 			local c = fovCircle.circle
@@ -681,15 +659,6 @@ return function(api)
 		local color = parseHex(s["silent.fovColor"])
 		if color then fov.Color = color end
 		if type(s["silent.fovSyncEsp"]) == "boolean" then fov.SyncEsp = s["silent.fovSyncEsp"] end
-		applyCalls += 1
-		local line = ("fovVisible=%s radius=%s onlyWithGun=%s filled=%s opacity=%s followCursor=%s sync=%s | silent.enabled=%s mode=%s key=%s"):format(
-			tostring(fov.Visible), tostring(fov.Radius), tostring(fov.OnlyWhenGunEquipped), tostring(fov.Filled),
-			tostring(fov.Opacity), tostring(fov.FollowCursor), tostring(fov.SyncEsp),
-			tostring(s["silent.enabled"]), tostring(s["silent.mode"]), tostring(s["silent.key"]))
-		if line ~= lastApplyLine then
-			lastApplyLine = line
-			dbg("Apply #" .. applyCalls .. ": " .. line .. " | raw silent.fovVisible=" .. tostring(s["silent.fovVisible"]))
-		end
 		if fov.Visible then ensureFov() end
 		restyle()
 
@@ -701,26 +670,10 @@ return function(api)
 	end
 
 	function module.Unload()
-		unloaded = true
 		bind.Destroy()
 		uninstall()
 		stopFov()
 	end
-
-	-- state ticker: every 4 s while debugging, so the console shows what the circle is doing
-	task.spawn(function()
-		while not unloaded do
-			task.wait(4)
-			if unloaded then break end
-			if debugOn() then
-				local camera = workspace.CurrentCamera
-				dbg(("tick: applyCalls=%d fovVisible=%s circle=%s session=%s camera=%s gunEquipped=%s | %s"):format(
-					applyCalls, tostring(CONFIG.FOV.Visible), tostring(fovCircle.circle ~= nil), tostring(session ~= nil),
-					tostring(camera ~= nil), tostring(equippedGun() ~= nil),
-					fovCircle.circle and fovCircle.circle.info and select(2, pcall(fovCircle.circle.info)) or "no circle object"))
-			end
-		end
-	end)
 
 	return module
 end
