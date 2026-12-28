@@ -418,7 +418,7 @@ return function(api)
 
 	-- ====== FOV circle: Drawing library when present, otherwise a ScreenGui ring (same as the UI's rage1.lua) ======
 	-- style(fov, color): color is the colour to draw with (fov.Color when nil)
-	local function createCircle()
+	local function createDrawingCircle()
 		if type(Drawing) == "table" and type(Drawing.new) == "function" then
 			local okDraw, circle = pcall(Drawing.new, "Circle")
 			if okDraw and circle then
@@ -442,10 +442,15 @@ return function(api)
 				}
 			end
 		end
+		return nil
+	end
+
+	local function createGuiCircle()
 		local gui = Instance.new("ScreenGui")
 		gui.Name = "FrostSilentFov"
 		gui.IgnoreGuiInset = true
 		gui.ResetOnSpawn = false
+		gui.DisplayOrder = 10000
 		local frame = Instance.new("Frame")
 		frame.AnchorPoint = Vector2.new(0.5, 0.5)
 		frame.BorderSizePixel = 0
@@ -458,10 +463,11 @@ return function(api)
 		stroke.Parent = frame
 		local okHui, hui = pcall(function() return gethui() end)
 		local parent = (okHui and typeof(hui) == "Instance") and hui or game:GetService("CoreGui")
-		if not pcall(function() gui.Parent = parent end) then
+		if not pcall(function() gui.Parent = parent end) or gui.Parent ~= parent then
 			gui.Parent = player:WaitForChild("PlayerGui")
 		end
 		return {
+			kind = "ScreenGui",
 			style = function(fov, color)
 				local c = color or fov.Color
 				frame.BackgroundColor3 = c
@@ -480,6 +486,16 @@ return function(api)
 				gui:Destroy()
 			end,
 		}
+	end
+
+	-- Native ScreenGui ring first (behaves the same on every executor), Drawing only when that cannot be built.
+	local function createCircle()
+		local ok, circle = pcall(createGuiCircle)
+		if ok and circle then return circle end
+		warn("[Frost/Silent] ScreenGui FOV ring failed (" .. tostring(circle) .. "), trying Drawing")
+		circle = createDrawingCircle()
+		if circle then circle.kind = "Drawing" end
+		return circle
 	end
 
 	-- the colour the circle should have right now: the live Name ESP colour when synced and available,
@@ -516,11 +532,12 @@ return function(api)
 		if not ok or not circle then
 			if not fovCircle.warned then
 				fovCircle.warned = true
-				warn("[Frost/Silent] could not create the FOV circle: " .. tostring(circle))
+				warn("[Frost/Silent] could not create the FOV circle: " .. tostring(circle or "no ScreenGui and no Drawing library"))
 			end
 			return
 		end
 		fovCircle.circle = circle
+		print("[Frost/Silent] FOV circle created (" .. tostring(circle.kind) .. ", radius " .. tostring(CONFIG.FOV.Radius) .. ")")
 		restyle()
 		fovCircle.conn = RunService.RenderStepped:Connect(function()
 			local c = fovCircle.circle
