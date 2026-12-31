@@ -10,8 +10,15 @@
 	Cross-file contract on api.shared (replaces getgenv().FrostRage of the UI version):
 		shared.shot          rage1: { part, time, position } of the last silent-aim shot; read here by Bullet TP
 		shared.aimOn         rage1: true while Silent Aim is installed
+		shared.requestAim    rage1: function(on) -> boolean. Auto Enable Requirements calls this to ask Silent Aim
+		                     to run (true) or to let go (false). Silent Aim runs while its own key binding OR this
+		                     request wants it. Needs the rage1.lua of this version; guarded with a type() check.
 		shared.pickMarked    rage1: function(origin, range) -> BasePart or nil, set while Silent Aim is installed
 		shared.velocityOf    rage1: function(part) -> Vector3, set while Silent Aim is installed
+		shared.trackOf       rage1: function(part) -> { velocity, health, teleports } or nil, set while Silent Aim
+		                     is installed. teleports is an array of distances (studs from you) at which the target
+		                     landed after a detected teleport in roughly the last 3 seconds, oldest first. Used by
+		                     Smart Weapon Select; guarded with a type() check everywhere it is read.
 		shared.select        rage1: the live { Mode, RotateInterval } table of the multi-target pick; written here
 		shared.marks         frost_client.lua: [userId string] = "friendly" | "target" from the panel's Players tab
 		shared.autoOn        set here: true only while Auto Use is engaged; rage1 then prefers the marked-target pick
@@ -23,7 +30,9 @@
 		bullet.enabled   (no keybind and no other option; the origin offset stays at its default of 3 studs)
 		auto.enabled, auto.targetSource ("Marked" | "Manual"), auto.manualNames (comma separated usernames),
 		auto.selectMode, auto.rotateIntervalMs, auto.switchWeapons, auto.skipEmpty, auto.autoReload, auto.lookaheadMs,
-		auto.hysteresis, auto.switchIntervalMs, auto.rangeTactical, auto.rangeDoubleBarrel, auto.rangeRevolver
+		auto.hysteresis, auto.switchIntervalMs, auto.rangeTactical, auto.rangeDoubleBarrel, auto.rangeRevolver,
+		auto.autoEnableDeps (Auto Enable Requirements), auto.smartSelect (Smart Weapon Select), auto.preEquip
+		(Pre-Equip, needs Smart Weapon Select)
 
 	Ported from tabs/rage/rage2.lua of the FrostClient UI (Rapid Fire cooldown patch + hold-to-fire, Bullet Teleport
 	FireServer origin rewrite, Auto Use) with the same game names. NOT ported: Auto Use's Teleport, HvH mode, Roam,
@@ -32,9 +41,39 @@
 	Auto Use gating: the panel switch only records what you want ("requested"). A Heartbeat monitor engages the real
 	effect once Silent Aim, Rapid Fire and Bullet TP are all running (any key mode) and disengages the instant one stops.
 	While engaged it shares Rapid Fire's cooldown clock (lastActivate), so holding the mouse and Auto Use never double the rate.
+
+	Auto Enable Requirements (auto.autoEnableDeps, opt-in): while Auto Use is requested, it asks Rapid Fire and
+	Bullet TP (in this file) and Silent Aim (through shared.requestAim, in rage1.lua) to run, on top of whatever
+	your own switches and keybinds already want. Each of the three tracks "key wants it" and "auto wants it"
+	separately and runs while either is true, so turning Auto Use off only releases what IT asked for; anything
+	you turned on yourself with its own switch stays on. If the three still are not all running 3 seconds after
+	being requested (a module failed to load), it warns once and keeps trying every frame; it does not give up.
+
 	Each frame: pick the nearest / lowest-health / sticky / rotating marked target within the longest weapon range,
-	choose the gun whose range fits (predictively, using the target's velocity from rage1), equip it, fire it. No movement
-	of the character at all.
+	choose the gun (by range, or by Smart Weapon Select if that is on), equip it, fire it. No movement of the
+	character at all.
+
+	Smart Weapon Select (auto.smartSelect, opt-in): instead of picking the ladder gun whose range covers the
+	distance, it scores every ladder gun by an estimated time to kill (shots needed from the target's current
+	health and the gun's Damage, times the gun's actual firing cooldown, plus a reload penalty if ammo is short
+	and an equip-switch penalty if the gun is not already in hand) at up to three distance scenarios: the current
+	distance, the Lookahead-predicted distance, and -- if the target has teleported in roughly the last 3 seconds
+	-- the median distance it teleported to, weighted by how many recent teleports there were (capped at 3). The
+	gun already in hand is kept unless another one scores at least 10% better, so it does not flip on noise.
+	UNCALIBRATED: this assumes a tool's Damage attribute is the damage dealt per Activate() (one trigger pull). If
+	a shotgun actually fires several pellets per Activate() with per-pellet Damage, this undercounts its real
+	damage -- log #args[4] in the Bullet TP FireServer hook below to find the real pellet count per gun before
+	trusting shotgun time-to-kill numbers. The reload penalty (SMART_RELOAD_PENALTY) is a flat, unmeasured stand-in
+	for the real in-game reload duration; tune it once you have measured that. If Smart Weapon Select itself
+	errors, it falls back to the old range-only ladder for that frame and warns once.
+
+	Pre-Equip (auto.preEquip, opt-in, needs Smart Weapon Select on): while no target is in reach, it looks at every
+	target (whether or not it is in current weapon range) and equips the gun Smart Weapon Select would pick for
+	whichever is closer: where the target will be after Lookahead if it is closing the distance, or the median
+	teleport-arrival distance if it has been teleporting recently. It never fires -- actFast still only fires while
+	a target is in auto.mode == "target", exactly as before -- so a target that teleports next to you is met with
+	the right gun already equipped instead of losing the first shot to an equip delay. This is a heuristic (it
+	assumes the next teleport lands near the last few did); tune Teleport Detect Distance and Lookahead in game.
 
 	Auto Reload (auto.autoReload, same steps as hvh.lua): a gun of the ladder with Ammo at 0 is reloaded by equipping it,
 	pressing R and putting it away, but only while Auto Use has nothing it can fire (no target in range, or no usable gun
@@ -50,7 +89,8 @@
 		"Reloading"; the Activated handler's script source contains "GunClient"; R is the reload key;
 		ReplicatedStorage.MainRemotes.MainRemoteEvent:FireServer("ShootGun", _, origin, list, hitPos, hitInstance);
 		the three weapon names above
-	Not measured: how far the server lets a shot's origin move, anti-cheat reaction, the guns' real ranges.
+	Not measured: how far the server lets a shot's origin move, anti-cheat reaction, the guns' real ranges, the
+	real pellet count per Activate() for the shotguns, the real reload duration.
 
 	Bullet TP uses one __namecall hook for the whole executor session. A hook cannot be removed, so after Unload it
 	stays in the game's metatable as a pass-through (env.FrostWebRewrite = nil) and the module's closure stays alive.
@@ -80,6 +120,9 @@ return function(api)
 			Hysteresis = 5,
 			SkipEmpty = true,
 			AutoReload = false,     -- reload an empty gun while there is nothing to fire
+			AutoEnableDeps = false, -- opt-in: Auto Use starts Silent Aim, Rapid Fire and Bullet TP itself while it wants to run
+			SmartSelect = false,    -- opt-in: choose the gun by estimated time to kill instead of range alone
+			PreEquip = false,       -- opt-in, needs SmartSelect: equip the predicted next gun before the target is in range
 			Weapons = {
 				{ name = "[TacticalShotgun]", range = 65 },
 				{ name = "[Double-Barrel SG]", range = 95 },
@@ -92,6 +135,9 @@ return function(api)
 	local RELOAD_HOLD = 0.15   -- s the gun stays equipped after R
 	local RELOAD_TIMEOUT = 3   -- s before an unfinished reload is tried again
 	local KEY_HOLD = 0.1       -- s the simulated R key stays down
+	-- UNCALIBRATED: stand-in for the real in-game reload duration, which has not been measured. Used only to rank
+	-- guns by estimated time to kill in Smart Weapon Select; does not affect Auto Reload's own timing above.
+	local SMART_RELOAD_PENALTY = 1.0
 
 	local canPatch = type(getconnections) == "function"
 		and type(debug.getupvalues) == "function"
@@ -261,6 +307,18 @@ return function(api)
 		return true
 	end
 
+	-- rapidWant.key: your own key binding (Hold/Toggle/Always) wants Rapid Fire on.
+	-- rapidWant.auto: Auto Enable Requirements wants it on. Runs while either is true, stops only when both are false,
+	-- so Auto Use turning off never switches off a Rapid Fire you turned on yourself.
+	local rapidWant = { key = false, auto = false }
+	local function evalRapid()
+		if rapidWant.key or rapidWant.auto then installRapid() else uninstallRapid() end
+	end
+	local function requestRapid(on)
+		rapidWant.auto = on and true or false
+		evalRapid()
+	end
+
 	-- ====== Bullet TP ======
 	-- Called from the FireServer hook. Must not make colon calls: they would overwrite the pending namecall method.
 	local function rewriteShot(args)
@@ -319,6 +377,17 @@ return function(api)
 		end
 	end
 
+	-- bulletWant.panel: the panel's own Bullet TP switch is on. bulletWant.auto: Auto Enable Requirements wants it
+	-- on. Runs while either is true, same pattern as rapidWant above.
+	local bulletWant = { panel = false, auto = false }
+	local function evalBullet()
+		setTeleport(bulletWant.panel or bulletWant.auto)
+	end
+	local function requestBullet(on)
+		bulletWant.auto = on and true or false
+		evalBullet()
+	end
+
 	-- ====== Auto Use ======
 	-- Players to shoot at: the ones marked "target" on the panel's Players tab, or the usernames typed in the panel.
 	local function currentTargets()
@@ -345,6 +414,10 @@ return function(api)
 	end
 
 	local requestedAuto, engagedAuto = false, false
+	-- Auto Enable Requirements bookkeeping: depsRequested is whether we currently have an open request in for
+	-- Silent Aim/Rapid Fire/Bullet TP; depsRequestedAt is when that request started, to time the one-time warning.
+	local depsRequested, depsRequestedAt, depsWarned = false, 0, false
+	local smartWarned = false -- Smart Weapon Select fallback warning, shown once
 	local reloadJob = nil  -- { name, start, pressed, keepHeld } while Auto Reload is working on a gun
 	local reloadRetry = {} -- [gun name] = os.clock() when it may be tried again
 
@@ -359,6 +432,30 @@ return function(api)
 		if engagedAuto then return end
 		engagedAuto, shared.autoOn = true, true
 		print("[Frost/Auto] Auto Use engaged")
+	end
+
+	-- Auto Enable Requirements: while Auto Use is requested and this option is on, ask Rapid Fire, Bullet TP and
+	-- (through shared.requestAim) Silent Aim to run. Releases only its own request when Auto Use stops wanting it,
+	-- never touching anything the key bindings turned on themselves. Warns once if the three are still not all
+	-- running 3 seconds after being asked (a module may have failed to load) and keeps retrying every frame.
+	local function manageDeps()
+		local cfg = CONFIG.AutoUse
+		local wantDeps = requestedAuto and cfg.AutoEnableDeps
+		if wantDeps and not depsRequested then
+			depsRequested, depsRequestedAt, depsWarned = true, os.clock(), false
+			requestRapid(true)
+			requestBullet(true)
+			if type(shared.requestAim) == "function" then shared.requestAim(true) end
+		elseif not wantDeps and depsRequested then
+			depsRequested = false
+			requestRapid(false)
+			requestBullet(false)
+			if type(shared.requestAim) == "function" then shared.requestAim(false) end
+		end
+		if depsRequested and not depsWarned and not dependenciesMet() and os.clock() - depsRequestedAt > 3 then
+			depsWarned = true
+			warn("[Frost/Auto] Auto Enable Requirements could not start Silent Aim, Rapid Fire or Bullet TP yet (a module may have failed to load); still trying")
+		end
 	end
 
 	-- ---- weapon ladder ----
@@ -419,6 +516,113 @@ return function(api)
 		return weaponFor(current, heldName)
 	end
 
+	-- ---- Smart Weapon Select ----
+	local function damageOf(tool)
+		local d = tool:FindFirstChild("Damage")
+		return d and tonumber(d.Value) or nil
+	end
+
+	local function ammoOf(tool)
+		local a = tool:FindFirstChild("Ammo")
+		return a and tonumber(a.Value) or nil
+	end
+
+	local function median(list)
+		if #list == 0 then return nil end
+		local sorted = table.clone(list)
+		table.sort(sorted)
+		local n = #sorted
+		if n % 2 == 1 then return sorted[(n + 1) / 2] end
+		return (sorted[n / 2] + sorted[n / 2 + 1]) / 2
+	end
+
+	-- Estimated seconds to kill with one ladder weapon at one distance scenario, given the target's current
+	-- health. math.huge means "don't own this gun" or "can't measure its damage/cooldown yet" (unknown stays
+	-- unknown rather than being guessed). See the file header for the pellet-count and reload-time caveats.
+	local function ttkFor(weapon, distance, health, heldName)
+		local tool = findTool(weapon.name)
+		if not tool then return math.huge end
+		local base = baseCooldown(tool)
+		local damage = damageOf(tool)
+		if not base or not damage or damage <= 0 then return math.huge end
+		local cfg = CONFIG.AutoUse
+		local reach = weapon.range + (weapon.name == heldName and cfg.Hysteresis or 0)
+		local cooldown = effectiveCooldown(base)
+		local shotsNeeded = math.max(1, math.ceil(health / damage))
+		local time = (shotsNeeded - 1) * cooldown
+		local ammo = ammoOf(tool) or 0
+		if cfg.SkipEmpty and ammo < shotsNeeded then
+			time = time + SMART_RELOAD_PENALTY
+		end
+		if tool.Name ~= heldName then
+			time = time + cfg.SwitchInterval
+		end
+		if distance > reach then
+			-- can't reach this scenario at all; a heavy penalty rather than a hard exclusion, so a gun that is
+			-- merely a little short still loses to one that genuinely cannot fire from here
+			time = time + 10
+		end
+		return time
+	end
+
+	-- Picks the ladder weapon with the lowest estimated time to kill across up to three distance scenarios: the
+	-- current distance, the Lookahead-predicted distance, and (if the target teleported recently) the median
+	-- teleport-arrival distance, weighted by how many teleports happened in roughly the last 3 seconds. Keeps the
+	-- gun already in hand unless another one scores at least 10% better. See the file header for the caveats this
+	-- estimate carries (pellet count, reload time).
+	local function smartChooseWeapon(root, part, heldName)
+		local cfg = CONFIG.AutoUse
+		local character = part.Parent
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local health = (humanoid and humanoid.Health) or math.huge
+		local velocityOf = shared.velocityOf
+		local targetVelocity = type(velocityOf) == "function" and velocityOf(part) or Vector3.zero
+		local offset = part.Position - root.Position
+		local current = offset.Magnitude
+		local relative = targetVelocity - root.AssemblyLinearVelocity
+		local lookahead = (offset + relative * cfg.Lookahead).Magnitude
+
+		local teleportDistance, teleportWeight = nil, 0
+		local trackOf = shared.trackOf
+		if type(trackOf) == "function" then
+			local track = trackOf(part)
+			if track then
+				if track.health then health = track.health end
+				if track.teleports and #track.teleports > 0 then
+					teleportDistance = median(track.teleports)
+					teleportWeight = math.min(#track.teleports, 3) / 3
+				end
+			end
+		end
+
+		local function scoreOf(weapon)
+			local total = ttkFor(weapon, current, health, heldName) + ttkFor(weapon, lookahead, health, heldName)
+			local weight = 2
+			if teleportDistance and teleportWeight > 0 then
+				total = total + ttkFor(weapon, teleportDistance, health, heldName) * teleportWeight
+				weight = weight + teleportWeight
+			end
+			return total / weight
+		end
+
+		local bestWeapon, bestScore = nil, math.huge
+		for _, weapon in ipairs(ladder) do
+			local score = scoreOf(weapon)
+			if score < bestScore then bestWeapon, bestScore = weapon, score end
+		end
+		if not bestWeapon then return nil end
+
+		if heldName then
+			for _, weapon in ipairs(ladder) do
+				if weapon.name == heldName then
+					if bestScore >= scoreOf(weapon) * 0.9 then return weapon end
+					break
+				end
+			end
+		end
+		return bestWeapon
+	end
+
 	local lastSwitch, missingWarned = 0, {}
 	local function ensureEquipped(weapon)
 		local character = player.Character
@@ -469,11 +673,76 @@ return function(api)
 		if part then
 			auto.part, auto.mode = part, "target"
 			if CONFIG.AutoUse.SwitchWeapons then
-				auto.weapon = chooseWeapon(root, part, held and held.Name)
+				if CONFIG.AutoUse.SmartSelect then
+					local ok, weapon = pcall(smartChooseWeapon, root, part, held and held.Name)
+					if ok then
+						auto.weapon = weapon
+					else
+						if not smartWarned then
+							smartWarned = true
+							warn("[Frost/Auto] Smart Weapon Select error (shown once), falling back to range-only this frame: " .. tostring(weapon))
+						end
+						auto.weapon = chooseWeapon(root, part, held and held.Name)
+					end
+				else
+					auto.weapon = chooseWeapon(root, part, held and held.Name)
+				end
 			end
 			return
 		end
 		auto.mode = #currentTargets() > 0 and "waiting" or "none"
+	end
+
+	-- Pre-Equip: while no target is in reach, equip the gun Smart Weapon Select would pick for whichever tracked
+	-- target is closing fastest or teleported most recently, so the first shot isn't lost to an equip delay when
+	-- it arrives. Never fires on its own -- actFast below still requires auto.mode == "target". Heuristic; tune in
+	-- game. If anything here errors, it skips this frame rather than breaking Auto Use.
+	local function preEquipScan()
+		if not (CONFIG.AutoUse.PreEquip and CONFIG.AutoUse.SmartSelect) then return end
+		if auto.mode == "target" or auto.mode == "off" or auto.mode == "dead" then return end
+		local ok = pcall(function()
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			if not (humanoid and root) or humanoid.Health <= 0 then return end
+			local held = character:FindFirstChildOfClass("Tool")
+			local velocityOf = shared.velocityOf
+			local trackOf = shared.trackOf
+			local bestWeapon, bestEta = nil, math.huge
+			for _, plr in ipairs(currentTargets()) do
+				local targetCharacter = plr.Character
+				local part = targetCharacter and targetCharacter:FindFirstChild("HumanoidRootPart")
+				if part then
+					local track = type(trackOf) == "function" and trackOf(part) or nil
+					local velocity = (type(velocityOf) == "function" and velocityOf(part)) or (track and track.velocity) or Vector3.zero
+					local offset = part.Position - root.Position
+					local current = offset.Magnitude
+					local relative = velocity - root.AssemblyLinearVelocity
+					local lookahead = (offset + relative * CONFIG.AutoUse.Lookahead).Magnitude
+					local closing = current - lookahead
+					local teleportDistance = (track and track.teleports and #track.teleports > 0) and median(track.teleports) or nil
+
+					local candidateDistance, eta = nil, nil
+					if closing > 0.5 then
+						candidateDistance, eta = lookahead, CONFIG.AutoUse.Lookahead
+					elseif teleportDistance then
+						candidateDistance, eta = teleportDistance, 0
+					end
+					if candidateDistance then
+						local targetHumanoid = targetCharacter:FindFirstChildOfClass("Humanoid")
+						local health = (track and track.health) or (targetHumanoid and targetHumanoid.Health) or math.huge
+						local best, bestScore = nil, math.huge
+						for _, weapon in ipairs(ladder) do
+							local score = ttkFor(weapon, candidateDistance, health, held and held.Name)
+							if score < bestScore then best, bestScore = weapon, score end
+						end
+						if best and eta < bestEta then bestWeapon, bestEta = best, eta end
+					end
+				end
+			end
+			if bestWeapon then ensureEquipped(bestWeapon) end
+		end)
+		return ok
 	end
 
 	-- ---- Auto Reload ----
@@ -611,12 +880,14 @@ return function(api)
 
 	local autoConns = {
 		RunService.Heartbeat:Connect(guarded(function()
+			manageDeps()
 			if requestedAuto and not engagedAuto and dependenciesMet() then
 				engageAuto()
 			elseif engagedAuto and not dependenciesMet() then
 				disengageAuto("Silent Aim, Rapid Fire or Bullet TP was turned off")
 			end
 			acquire()
+			preEquipScan()
 			stepAutoReload()
 			actFast()
 		end)),
@@ -642,6 +913,9 @@ return function(api)
 		if type(s["auto.switchWeapons"]) == "boolean" then cfg.SwitchWeapons = s["auto.switchWeapons"] end
 		if type(s["auto.skipEmpty"]) == "boolean" then cfg.SkipEmpty = s["auto.skipEmpty"] end
 		if type(s["auto.autoReload"]) == "boolean" then cfg.AutoReload = s["auto.autoReload"] end
+		if type(s["auto.autoEnableDeps"]) == "boolean" then cfg.AutoEnableDeps = s["auto.autoEnableDeps"] end
+		if type(s["auto.smartSelect"]) == "boolean" then cfg.SmartSelect = s["auto.smartSelect"] end
+		if type(s["auto.preEquip"]) == "boolean" then cfg.PreEquip = s["auto.preEquip"] end
 		local lookahead = s["auto.lookaheadMs"]
 		if type(lookahead) == "number" and lookahead >= 0 then cfg.Lookahead = lookahead / 1000 end
 		local hysteresis = s["auto.hysteresis"]
@@ -671,8 +945,8 @@ return function(api)
 
 		requestedAuto = s["auto.enabled"] == true
 		if requestedAuto then
-			if not wasRequested and not dependenciesMet() then
-				warn("[Frost/Auto] Auto Use is waiting: turn on Silent Aim, Rapid Fire and Bullet TP first (any key mode)")
+			if not wasRequested and not dependenciesMet() and not cfg.AutoEnableDeps then
+				warn("[Frost/Auto] Auto Use is waiting: turn on Silent Aim, Rapid Fire and Bullet TP first (any key mode), or enable Auto Enable Requirements")
 			end
 		else
 			disengageAuto()
@@ -682,7 +956,8 @@ return function(api)
 
 	-- ====== module ======
 	local rapidBind = api.makeBind(function(active)
-		if active then installRapid() else uninstallRapid() end
+		rapidWant.key = active
+		evalRapid()
 	end)
 
 	local module = {}
@@ -696,12 +971,18 @@ return function(api)
 		cfg.IgnoreCooldownAttribute = s["rapid.clearCooldownAttribute"] == true
 		if rapid then applyCooldowns() end
 		rapidBind.Set(s["rapid.enabled"] == true, s["rapid.key"], s["rapid.mode"])
-		setTeleport(s["bullet.enabled"] == true)
+		bulletWant.panel = s["bullet.enabled"] == true
+		evalBullet()
 		applyAuto(s)
 	end
 
 	function module.Status()
-		return { rapid = rapid ~= nil, bullet = env.FrostWebRewrite == rewriteShot, auto = engagedAuto }
+		return {
+			rapid = rapid ~= nil,
+			bullet = env.FrostWebRewrite == rewriteShot,
+			auto = engagedAuto,
+			autoDeps = depsRequested, -- diagnostic: Auto Enable Requirements currently has an open request in
+		}
 	end
 
 	function module.Unload()
