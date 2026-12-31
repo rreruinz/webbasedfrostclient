@@ -14,14 +14,33 @@
 		FOV circle: silent.fovVisible, silent.fovRadius (px, also the targeting radius), silent.fovFollowCursor,
 		silent.fovOnlyWithGun, silent.fovFilled, silent.fovOpacity (percent), silent.fovColor ("#rrggbb"),
 		silent.fovSyncEsp (true: the circle takes the live Name ESP colour, animation included, instead of fovColor)
+		auto.teleportDistance (owned by rage2.lua's Auto Use panel section, read here too: the teleport-detect
+		distance threshold used by Smart Weapon Select's target tracking, see shared.trackOf below)
 
 	Ported from tabs/rage/rage1.lua of the FrostClient UI (Silent Aim, target pick, prediction, FOV circle) with the
 	same game names. The UI's medic features and Auto Use link are not part of this module. Prediction uses the UI's
 	default numbers; they are not on the panel. FOV circle thickness (1.5) and the faint fill (0.08) are fixed as in the UI.
 
 	Auto Use contract with rage2.lua (api.shared): this module sets shared.select (live { Mode, RotateInterval }),
-	shared.aimOn, shared.pickMarked(origin, range) and shared.velocityOf(part) while Silent Aim is installed; it reads
-	shared.getTargets() (players Auto Use shoots at) and shared.autoOn (prefer those players over the FOV pick).
+	shared.aimOn, shared.pickMarked(origin, range), shared.velocityOf(part) and shared.trackOf(part) while Silent
+	Aim is installed; it reads shared.getTargets() (players Auto Use shoots at) and shared.autoOn (prefer those
+	players over the FOV pick). It also exposes shared.requestAim(on), independent of Silent Aim being installed,
+	so rage2.lua's Auto Enable Requirements can ask Silent Aim to run without going through its own key binding.
+
+	shared.requestAim(on): Silent Aim now runs while EITHER its own key binding (Hold/Toggle/Always) wants it on,
+	OR the last shared.requestAim(true) call wants it on and no shared.requestAim(false) has followed. This means
+	turning off Auto Enable Requirements never turns off a Silent Aim you switched on yourself, and the reverse.
+
+	shared.trackOf(part) -> { velocity, health, teleports } or nil, read by rage2.lua's Smart Weapon Select. It is
+	built from the same per-player tracking this module already does for velocity prediction (the `tracks` table
+	below), extended with the target's last known Humanoid.Health and a short log of recent teleports. A "teleport"
+	is a position jump that is both faster than the existing ResetSpeed gate (150 studs/s, already used to reject
+	noise from the velocity smoother) and at least silent.auto.teleportDistance studs (CONFIG.Prediction.TeleportDistance,
+	default 20, settable from the panel as auto.teleportDistance). teleports holds the distance (studs from you)
+	the target was at right after each such jump, for roughly the last 3 seconds, oldest first; rage2.lua uses the
+	median of these to estimate where a target that keeps teleporting near you is likely to land next. This is only
+	ever as good as "the next jump lands somewhere like the recent ones" -- it is a heuristic, not a measurement of
+	the game's own teleport logic, which is unknown.
 
 	FOV colour sync: it reads shared.getEspColor() (set by frost_client.lua from esp.lua) every frame while
 	silent.fovSyncEsp is on. Without that function, or before esp.lua has produced a colour, it uses silent.fovColor.
@@ -35,7 +54,7 @@
 		ReplicatedStorage.MainModule (CheckTeam, Ignored)
 		tool children Ammo / Damage / Range, character BodyEffects "K.O" / "Dead"
 	Not measured: Stats.Network.ServerStatsItem["Data Ping"] (pcall-guarded), whether the server rejects hit positions
-	far from the hit part.
+	far from the hit part, whether a detected "teleport" is really the game's own teleport or just a very fast dash.
 ]]
 return function(api)
 	local Players = game:GetService("Players")
@@ -64,6 +83,7 @@ return function(api)
 		Prediction = {
 			Enabled = true, LeadTime = 0.05, UsePing = true, PingFactor = 0.5, MaxLead = 0.35, MaxOffset = 25,
 			IgnoreVertical = true, SmoothingTime = 0.08, MinSpeed = 1, ResetSpeed = 150,
+			TeleportDistance = 20, -- studs; combined with ResetSpeed above to flag a teleport for shared.trackOf
 		},
 	}
 
@@ -75,7 +95,11 @@ return function(api)
 	local friendCache, friendPending = {}, {}
 
 	-- ====== target velocity tracking (position deltas, not AssemblyLinearVelocity) ======
-	local tracks = setmetatable({}, { __mode = "k" }) -- [character] = { part, pos, t, vel }
+	-- Each track also carries the target's last known health and a short log of recent teleports, both read by
+	-- rage2.lua's Smart Weapon Select through shared.trackOf. Kept here because it is the same per-player loop
+	-- that already tracks position for the velocity smoother, so this costs one extra Humanoid lookup per player
+	-- per Heartbeat, not a second loop.
+	local tracks = setmetatable({}, { __mode = "k" }) -- [character] = { part, pos, t, vel, health, teleports }
 	local pingSeconds, pingStamp = 0, 0
 
 	local function refreshPing(now)
@@ -93,11 +117,15 @@ return function(api)
 		refreshPing(now)
 		local cfg = CONFIG.Prediction
 		local tau = math.max(cfg.SmoothingTime, 0.001)
+		local localCharacter = player.Character
+		local localRoot = localCharacter and localCharacter:FindFirstChild("HumanoidRootPart")
 		for _, other in ipairs(Players:GetPlayers()) do
 			local character = other ~= player and other.Character or nil
 			local root = character and character:FindFirstChild("HumanoidRootPart")
 			if root then
 				local position = root.Position
+				local humanoid = character:FindFirstChildOfClass("Humanoid")
+				local health = humanoid and humanoid.Health or nil
 				local track = tracks[character]
 				if track and track.part == root then
 					local dt = now - track.t
@@ -108,14 +136,21 @@ return function(api)
 							local sample = (position - track.pos) / dt
 							if sample.Magnitude > cfg.ResetSpeed then
 								track.vel = Vector3.zero
+								local displaced = (position - track.pos).Magnitude
+								if localRoot and displaced >= cfg.TeleportDistance then
+									local list = track.teleports
+									list[#list + 1] = { time = now, distance = (position - localRoot.Position).Magnitude }
+									if #list > 12 then table.remove(list, 1) end
+								end
 							else
 								track.vel = track.vel:Lerp(sample, 1 - math.exp(-dt / tau))
 							end
 						end
 						track.pos, track.t = position, now
 					end
+					if health then track.health = health end
 				else
-					tracks[character] = { part = root, pos = position, t = now, vel = Vector3.zero }
+					tracks[character] = { part = root, pos = position, t = now, vel = Vector3.zero, health = health, teleports = {} }
 				end
 			end
 		end
@@ -124,6 +159,20 @@ return function(api)
 	local function velocityOf(part)
 		local track = part and tracks[part.Parent]
 		return track and track.vel or Vector3.zero
+	end
+
+	-- { velocity, health, teleports } for the character that owns `part`, or nil if it isn't tracked yet.
+	-- teleports is a plain array of distances (studs from you), oldest first, filtered to roughly the last 3
+	-- seconds at read time; the cap of 12 stored entries above just bounds memory, not the window.
+	local function trackOf(part)
+		local track = part and tracks[part.Parent]
+		if not track then return nil end
+		local now = os.clock()
+		local teleports = {}
+		for _, entry in ipairs(track.teleports) do
+			if now - entry.time <= 3 then teleports[#teleports + 1] = entry.distance end
+		end
+		return { velocity = track.vel, health = track.health or math.huge, teleports = teleports }
 	end
 
 	local function predictPosition(part)
@@ -577,6 +626,7 @@ return function(api)
 		shared.aimOn = false -- Auto Use (rage2.lua) depends on this; must drop the moment Silent Aim stops
 		shared.pickMarked = nil
 		shared.velocityOf = nil
+		shared.trackOf = nil
 		selected.player = nil
 		for _, connection in ipairs(current.connections) do connection:Disconnect() end
 		if GunHandler.GetAim == wrappedGetAim then GunHandler.GetAim = original.GetAim end
@@ -621,13 +671,27 @@ return function(api)
 		end)
 		shared.pickMarked = pickMarked
 		shared.velocityOf = velocityOf
+		shared.trackOf = trackOf
 		shared.aimOn = true
 		return true
 	end
 
+	-- aimWant.key: your own key binding (Hold/Toggle/Always) wants Silent Aim on. aimWant.auto: rage2.lua's Auto
+	-- Enable Requirements wants it on, through shared.requestAim. Runs while either is true, stops only when both
+	-- are false, so Auto Use turning off never switches off a Silent Aim you turned on yourself, and the reverse.
+	local aimWant = { key = false, auto = false }
+	local function evalAim()
+		if aimWant.key or aimWant.auto then install() else uninstall() end
+	end
 	local bind = api.makeBind(function(active)
-		if active then install() else uninstall() end
+		aimWant.key = active
+		evalAim()
 	end)
+	shared.requestAim = function(on)
+		aimWant.auto = on and true or false
+		evalAim()
+		return session ~= nil
+	end
 
 	local function parseHex(text) -- "#rrggbb" -> Color3, nil when malformed
 		if type(text) ~= "string" then return nil end
@@ -645,6 +709,11 @@ return function(api)
 		CONFIG.IgnoreRagdolled = s["silent.knockedCheck"] == true
 		local maxDistance = s["silent.maxDistance"]
 		CONFIG.MaxDistance = (type(maxDistance) == "number" and maxDistance > 0) and maxDistance or nil
+
+		local teleportDistance = s["auto.teleportDistance"]
+		if type(teleportDistance) == "number" and teleportDistance == teleportDistance and teleportDistance >= 1 then
+			CONFIG.Prediction.TeleportDistance = teleportDistance
+		end
 
 		-- FOV: a key the server does not send (panel not redeployed yet) keeps its current value
 		local fov = CONFIG.FOV
@@ -671,8 +740,10 @@ return function(api)
 
 	function module.Unload()
 		bind.Destroy()
+		aimWant.key, aimWant.auto = false, false
 		uninstall()
 		stopFov()
+		shared.requestAim = nil
 	end
 
 	return module
