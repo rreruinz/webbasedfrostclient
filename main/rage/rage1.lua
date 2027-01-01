@@ -14,12 +14,14 @@
 		FOV circle: silent.fovVisible, silent.fovRadius (px, also the targeting radius), silent.fovFollowCursor,
 		silent.fovOnlyWithGun, silent.fovFilled, silent.fovOpacity (percent), silent.fovColor ("#rrggbb"),
 		silent.fovSyncEsp (true: the circle takes the live Name ESP colour, animation included, instead of fovColor)
+		Prediction: silent.predMethod ("Fit" | "Delta" | "Off"), silent.predLeadMs, silent.predWindowMs (Fit),
+		silent.predHoldMs (teleport hold), silent.predVertical
 		auto.teleportDistance (owned by rage2.lua's Auto Use panel section, read here too: the teleport-detect
 		distance threshold used by Smart Weapon Select's target tracking, see shared.trackOf below)
 
 	Ported from tabs/rage/rage1.lua of the FrostClient UI (Silent Aim, target pick, prediction, FOV circle) with the
-	same game names. The UI's medic features and Auto Use link are not part of this module. Prediction uses the UI's
-	default numbers; they are not on the panel. FOV circle thickness (1.5) and the faint fill (0.08) are fixed as in the UI.
+	same game names. The UI's medic features and Auto Use link are not part of this module. The prediction itself is
+	reworked (see "target tracking and prediction" below); its main numbers are on the panel and all are uncalibrated. FOV circle thickness (1.5) and the faint fill (0.08) are fixed as in the UI.
 
 	Auto Use contract with rage2.lua (api.shared): this module sets shared.select (live { Mode, RotateInterval }),
 	shared.aimOn, shared.pickMarked(origin, range), shared.velocityOf(part) and shared.trackOf(part) while Silent
@@ -81,9 +83,18 @@ return function(api)
 		Ragdoll = { HumanoidStates = true, BallSocketConstraints = true },
 		Select = { Mode = "Nearest", RotateInterval = 2.5 }, -- Auto Use's multi-target pick; written by rage2.lua
 		Prediction = {
-			Enabled = true, LeadTime = 0.05, UsePing = true, PingFactor = 0.5, MaxLead = 0.35, MaxOffset = 25,
-			IgnoreVertical = true, SmoothingTime = 0.08, MinSpeed = 1, ResetSpeed = 150,
-			TeleportDistance = 20, -- studs; combined with ResetSpeed above to flag a teleport for shared.trackOf
+			Enabled = true,
+			Method = "Fit",        -- "Fit" | "Delta" | "Off", see the tracking section
+			WindowSeconds = 0.25,  -- Fit: how much recent movement the line is fitted through; UNCALIBRATED
+			LeadTime = 0.05,       -- s of lead before the ping term; UNCALIBRATED, tune in game
+			UsePing = true, PingFactor = 0.5, -- lead += smoothed ping * PingFactor; UNCALIBRATED
+			MaxLead = 0.35, MaxOffset = 25,
+			Vertical = false,      -- lead the Y axis too (jumps and falls overshoot when on)
+			SmoothingTime = 0.08,  -- Delta only
+			MinSpeed = 1,
+			ResetSpeed = 150,      -- studs/s; a faster apparent move is a teleport or noise, never a velocity
+			TeleportDistance = 20, -- studs; with ResetSpeed it flags a teleport for shared.trackOf and the aim hold
+			TeleportHold = 0.35,   -- s after a teleport with no lead; aims at the middle of recent landings instead
 		},
 	}
 
@@ -94,13 +105,37 @@ return function(api)
 	local GunHandler, MainModule, original
 	local friendCache, friendPending = {}, {}
 
-	-- ====== target velocity tracking (position deltas, not AssemblyLinearVelocity) ======
-	-- Each track also carries the target's last known health and a short log of recent teleports, both read by
-	-- rage2.lua's Smart Weapon Select through shared.trackOf. Kept here because it is the same per-player loop
-	-- that already tracks position for the velocity smoother, so this costs one extra Humanoid lookup per player
-	-- per Heartbeat, not a second loop.
-	local tracks = setmetatable({}, { __mode = "k" }) -- [character] = { part, pos, t, vel, health, teleports }
+	-- ====== target tracking and prediction ======
+	-- One record per character: the distinct positions seen recently, a velocity estimate, the last health and a log
+	-- of teleports. Everything that predicts or scores targets (predictPosition here, Smart Weapon Select in rage2.lua
+	-- through shared.velocityOf / shared.trackOf) reads the same record, so they cannot disagree.
+	--
+	-- Velocity comes from observed positions, never from the part's Velocity properties: public descriptions of "velocity
+	-- desync" scripts say they feed fake velocity into the character, and position history is the one thing that cannot
+	-- be faked cheaply.
+	--
+	-- Prediction methods (silent.predMethod):
+	--   Fit   least-squares line through the distinct positions of the last WindowSeconds, evaluated at "now". Averaging
+	--         over a window removes jitter-style anti-aim and the stair-stepping of replicated positions. Right after a
+	--         teleport it stops leading (velocity is meaningless) and, if the target keeps landing in the same area,
+	--         aims at the middle of those landing spots instead of the last one.
+	--   Delta per-frame position change, exponentially smoothed. This is the previous behaviour, kept so the two can be
+	--         compared in game.
+	--   Off   aim at the position as replicated, no lead.
+	local SAMPLE_CAP = 24
+	local STALE_AFTER = 0.15     -- s without a new distinct position before a target counts as standing still
+	local CLUSTER_RADIUS = 18    -- studs; landings farther than this from the latest one are not averaged with it
+	local CENTROID_WINDOW = 0.8  -- s of landings that may be averaged
+	local MAX_BASE_SHIFT = 25    -- studs; a fitted/averaged base farther than this from the raw position is discarded
+
+	-- track = { part, pos, t, dvel, samples, lastMove, health, teleports, landings, holdUntil, fitVel, fitBase }
+	local tracks = setmetatable({}, { __mode = "k" }) -- [character] = track
 	local pingSeconds, pingStamp = 0, 0
+
+	local function push(list, item, cap)
+		list[#list + 1] = item
+		if #list > cap then table.remove(list, 1) end
+	end
 
 	local function refreshPing(now)
 		if now - pingStamp < 0.5 then return end
@@ -109,8 +144,69 @@ return function(api)
 			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
 		end)
 		if ok and type(value) == "number" and value == value and value >= 0 then
-			pingSeconds = value / 1000
+			local seconds = value / 1000
+			-- smoothed so one spike does not move every shot's lead
+			pingSeconds = pingSeconds == 0 and seconds or pingSeconds + (seconds - pingSeconds) * 0.3
 		end
+	end
+
+	-- Least-squares line p = base + slope * (t - now) through the samples of the last `window` seconds. Returns nil when
+	-- there is too little to trust (fewer than 3 samples or less than 40 ms between the first and last).
+	local function fitWindow(samples, now, window)
+		local n, sumT, sumT2 = 0, 0, 0
+		local sumP, sumTP = Vector3.zero, Vector3.zero
+		local first = nil
+		for i = #samples, 1, -1 do
+			local s = samples[i]
+			if now - s.t > window then break end
+			local tt = s.t - now
+			n += 1
+			sumT += tt
+			sumT2 += tt * tt
+			sumP += s.p
+			sumTP += s.p * tt
+			first = s.t
+		end
+		if n < 3 or not first or samples[#samples].t - first < 0.04 then return nil end
+		local denom = n * sumT2 - sumT * sumT
+		if denom < 1e-9 then return nil end
+		local slope = (sumTP * n - sumP * sumT) / denom
+		local base = (sumP - slope * sumT) / n
+		return slope, base
+	end
+
+	-- Middle of the recent landing spots that lie near the latest one; nil with fewer than two of them. Landings far from
+	-- the latest (e.g. a hop out to the void and back) are left out so they cannot drag the average into empty space.
+	local function landingCentroid(track, now)
+		local list = track.landings
+		local latest = list[#list]
+		if not latest or now - latest.t > CENTROID_WINDOW then return nil end
+		local sum, count = Vector3.zero, 0
+		for i = #list, 1, -1 do
+			local l = list[i]
+			if now - l.t > CENTROID_WINDOW then break end
+			if (l.p - latest.p).Magnitude <= CLUSTER_RADIUS then
+				sum += l.p
+				count += 1
+			end
+		end
+		if count < 2 then return nil end
+		return sum / count
+	end
+
+	-- fitVel / fitBase for the Fit method: (0, nil) means "no lead, use the raw position"
+	local function solve(track, now)
+		track.fitVel, track.fitBase = Vector3.zero, nil
+		if now < track.holdUntil then
+			track.fitBase = landingCentroid(track, now)
+			return
+		end
+		local samples = track.samples
+		local last = samples[#samples]
+		if not last or now - last.t > STALE_AFTER then return end
+		local slope, base = fitWindow(samples, now, CONFIG.Prediction.WindowSeconds)
+		if not slope or slope.Magnitude > CONFIG.Prediction.ResetSpeed then return end
+		track.fitVel, track.fitBase = slope, base
 	end
 
 	local function updateTracks(now)
@@ -130,35 +226,64 @@ return function(api)
 				if track and track.part == root then
 					local dt = now - track.t
 					if dt > 1e-4 then
+						local moved = (position - track.pos).Magnitude
 						if dt > 0.5 then
-							track.vel = Vector3.zero
+							track.dvel = Vector3.zero
+							table.clear(track.samples) -- too long a gap to connect the two sides of it
 						else
 							local sample = (position - track.pos) / dt
 							if sample.Magnitude > cfg.ResetSpeed then
-								track.vel = Vector3.zero
-								local displaced = (position - track.pos).Magnitude
-								if localRoot and displaced >= cfg.TeleportDistance then
-									local list = track.teleports
-									list[#list + 1] = { time = now, distance = (position - localRoot.Position).Magnitude }
-									if #list > 12 then table.remove(list, 1) end
+								track.dvel = Vector3.zero
+								if moved >= cfg.TeleportDistance then
+									-- a teleport: log how close it landed to us, remember where, restart the window
+									if localRoot then
+										push(track.teleports, { time = now, distance = (position - localRoot.Position).Magnitude }, 12)
+									end
+									push(track.landings, { t = now, p = position }, 8)
+									track.holdUntil = now + cfg.TeleportHold
+									table.clear(track.samples)
 								end
 							else
-								track.vel = track.vel:Lerp(sample, 1 - math.exp(-dt / tau))
+								track.dvel = track.dvel:Lerp(sample, 1 - math.exp(-dt / tau))
 							end
+						end
+						if moved > 1e-3 then
+							push(track.samples, { t = now, p = position }, SAMPLE_CAP)
+							track.lastMove = now
 						end
 						track.pos, track.t = position, now
 					end
 					if health then track.health = health end
 				else
-					tracks[character] = { part = root, pos = position, t = now, vel = Vector3.zero, health = health, teleports = {} }
+					track = {
+						part = root, pos = position, t = now, dvel = Vector3.zero,
+						samples = { { t = now, p = position } }, lastMove = now, health = health,
+						teleports = {}, landings = {}, holdUntil = 0, fitVel = Vector3.zero, fitBase = nil,
+					}
+					tracks[character] = track
 				end
+				solve(track, now)
 			end
 		end
 	end
 
+	local function selectedVelocity(track)
+		local method = CONFIG.Prediction.Method
+		if method == "Fit" then return track.fitVel end
+		if method == "Delta" then return track.dvel end
+		return Vector3.zero
+	end
+
+	-- What rage2.lua reads. Unlike the aim, it keeps working when the aim method is "Off": Auto Use's weapon scoring still
+	-- needs to know whether a target is closing in, so "Off" reads the Fit estimate here.
+	local function sharedVelocity(track)
+		if CONFIG.Prediction.Method == "Delta" then return track.dvel end
+		return track.fitVel
+	end
+
 	local function velocityOf(part)
 		local track = part and tracks[part.Parent]
-		return track and track.vel or Vector3.zero
+		return track and sharedVelocity(track) or Vector3.zero
 	end
 
 	-- { velocity, health, teleports } for the character that owns `part`, or nil if it isn't tracked yet.
@@ -172,22 +297,30 @@ return function(api)
 		for _, entry in ipairs(track.teleports) do
 			if now - entry.time <= 3 then teleports[#teleports + 1] = entry.distance end
 		end
-		return { velocity = track.vel, health = track.health or math.huge, teleports = teleports }
+		return { velocity = sharedVelocity(track), health = track.health or math.huge, teleports = teleports }
 	end
 
+	-- Where to aim: the base position (fitted or averaged when the method has one, otherwise the raw position) plus
+	-- velocity * lead. lead = LeadTime + smoothed ping * PingFactor, capped at MaxLead; the ping term stands in for
+	-- the time the position you see is already old plus the time your shot needs to arrive.
 	local function predictPosition(part)
-		local position = part.Position
 		local cfg = CONFIG.Prediction
-		if not cfg.Enabled then return position end
-		local velocity = velocityOf(part)
-		if cfg.IgnoreVertical then velocity = Vector3.new(velocity.X, 0, velocity.Z) end
-		if velocity.Magnitude < cfg.MinSpeed then return position end
+		local position = part.Position
+		if not cfg.Enabled or cfg.Method == "Off" then return position end
+		local track = tracks[part.Parent]
+		local base = position
+		if cfg.Method == "Fit" and track and track.fitBase and (track.fitBase - position).Magnitude <= MAX_BASE_SHIFT then
+			base = track.fitBase
+		end
+		local velocity = track and selectedVelocity(track) or Vector3.zero
+		if not cfg.Vertical then velocity = Vector3.new(velocity.X, 0, velocity.Z) end
+		if velocity.Magnitude < cfg.MinSpeed then return base end
 		local lead = cfg.LeadTime
 		if cfg.UsePing then lead += pingSeconds * cfg.PingFactor end
 		lead = math.clamp(lead, 0, cfg.MaxLead)
 		local offset = velocity * lead
 		if offset.Magnitude > cfg.MaxOffset then offset = offset.Unit * cfg.MaxOffset end
-		return position + offset
+		return base + offset
 	end
 
 	-- ====== game queries ======
@@ -714,6 +847,17 @@ return function(api)
 		if type(teleportDistance) == "number" and teleportDistance == teleportDistance and teleportDistance >= 1 then
 			CONFIG.Prediction.TeleportDistance = teleportDistance
 		end
+
+		local prediction = CONFIG.Prediction
+		local method = s["silent.predMethod"]
+		if method == "Fit" or method == "Delta" or method == "Off" then prediction.Method = method end
+		local leadMs = s["silent.predLeadMs"]
+		if type(leadMs) == "number" and leadMs == leadMs and leadMs >= 0 then prediction.LeadTime = math.min(leadMs, 500) / 1000 end
+		local windowMs = s["silent.predWindowMs"]
+		if type(windowMs) == "number" and windowMs == windowMs and windowMs >= 40 then prediction.WindowSeconds = math.min(windowMs, 1000) / 1000 end
+		local holdMs = s["silent.predHoldMs"]
+		if type(holdMs) == "number" and holdMs == holdMs and holdMs >= 0 then prediction.TeleportHold = math.min(holdMs, 2000) / 1000 end
+		if type(s["silent.predVertical"]) == "boolean" then prediction.Vertical = s["silent.predVertical"] end
 
 		-- FOV: a key the server does not send (panel not redeployed yet) keeps its current value
 		local fov = CONFIG.FOV
